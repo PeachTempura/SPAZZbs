@@ -709,9 +709,12 @@ void SpazzChatView::StatusChanged(int platform)
 	lastState[size_t(platform)] = st;
 	const QString name = QString::fromUtf8(kPlatforms[platform].name);
 	if (st == SpazzChatConnector::Live && was != SpazzChatConnector::Live) {
+		lastProblem[size_t(platform)].clear();
 		SystemNote(platform, QTStr("SpazzChat.Connected").arg(name));
 	} else if ((st == SpazzChatConnector::Failed || st == SpazzChatConnector::Waiting) && st != was &&
-		   !c->Detail().isEmpty()) {
+		   !c->Detail().isEmpty() && c->Detail() != lastProblem[size_t(platform)]) {
+		/* the same problem again on a retry only shows on the chip's tooltip */
+		lastProblem[size_t(platform)] = c->Detail();
 		SystemNote(platform, c->Detail());
 	}
 }

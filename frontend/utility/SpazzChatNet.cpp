@@ -11,11 +11,16 @@
 #include "SpazzChatNet.hpp"
 
 #include <QCryptographicHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRandomGenerator>
 #include <QSslSocket>
+
+#include <util/base.h>
 
 #include <algorithm>
 
@@ -469,8 +474,48 @@ void SpazzTwitchChat::OnReadable()
 /* ------------------------------------------------------------------------ */
 /* Kick: chatroom id, then Pusher over a websocket                           */
 
-static const char *kKickPusher =
-	"wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0&flash=false";
+/* Kick rotates its Pusher key now and then. Ask Kick which one is current
+ * (the same call its own web player makes); this is only the fallback. */
+static const char *kKickPusherKey = "34bf7a0ff419a2a775b9";
+static const char *kKickPusherCluster = "us2";
+
+/* finds the first string value for `key` anywhere in a JSON document */
+static QString KickFindString(const QJsonValue &v, const QString &key)
+{
+	if (v.isObject()) {
+		const QJsonObject o = v.toObject();
+		if (o.value(key).isString()) {
+			return o.value(key).toString();
+		}
+		for (auto it = o.begin(); it != o.end(); ++it) {
+			const QString found = KickFindString(it.value(), key);
+			if (!found.isEmpty()) {
+				return found;
+			}
+		}
+	} else if (v.isArray()) {
+		for (const QJsonValue &x : v.toArray()) {
+			const QString found = KickFindString(x, key);
+			if (!found.isEmpty()) {
+				return found;
+			}
+		}
+	}
+	return QString();
+}
+
+static bool KickPlainToken(const QString &s)
+{
+	if (s.isEmpty() || s.size() > 64) {
+		return false;
+	}
+	for (QChar c : s) {
+		if (!c.isLetterOrNumber() && c != u'-') {
+			return false;
+		}
+	}
+	return true;
+}
 
 SpazzKickChat::SpazzKickChat(QNetworkAccessManager *net_, QObject *parent) : SpazzChatConnector(Kick, net_, parent)
 {
@@ -561,6 +606,8 @@ void SpazzKickChat::Connect()
 				}
 				break;
 			case KickEvent::Error:
+				/* most likely the key was rotated: look it up again */
+				pusherKey.clear();
 				ws->Close();
 				RetryLater(QString::fromStdString(e.error));
 				break;
@@ -573,8 +620,52 @@ void SpazzKickChat::Connect()
 			RetryLater(QStringLiteral("Kick chat: %1").arg(why));
 		};
 	}
+	if (pusherKey.isEmpty()) {
+		FindPusherKey();
+		return;
+	}
 	pingTimer.start();
-	ws->Open(QUrl(QString::fromUtf8(kKickPusher)));
+	ws->Open(QUrl(QStringLiteral("wss://ws-%1.pusher.com/app/%2?protocol=7&client=js&version=8.4.0&flash=false")
+			      .arg(pusherCluster, pusherKey)));
+}
+
+void SpazzKickChat::FindPusherKey()
+{
+	const QByteArray body = R"({"capabilities":{"accepted_providers":[{"provider":"pusher"}]}})";
+	QNetworkReply *r = Post(QUrl(QStringLiteral("https://web.kick.com/api/v1/realtime/connection")), body,
+				{{"Origin", "https://kick.com"}, {"Referer", "https://kick.com/"}});
+	auto useFallback = [this]() {
+		pusherKey = QString::fromUtf8(kKickPusherKey);
+		pusherCluster = QString::fromUtf8(kKickPusherCluster);
+		Connect();
+	};
+	if (!r) {
+		useFallback();
+		return;
+	}
+	connect(r, &QNetworkReply::finished, this, [this, r, useFallback]() {
+		QString err;
+		int status = 0;
+		const QByteArray reply = TakeReply(r, pending, err, status);
+		if (!running) {
+			return;
+		}
+		const QJsonValue doc = QJsonDocument::fromJson(reply).object();
+		const QString key = KickFindString(doc, QStringLiteral("app_key"));
+		QString cluster = KickFindString(doc, QStringLiteral("cluster"));
+		if (!KickPlainToken(cluster)) {
+			cluster = QString::fromUtf8(kKickPusherCluster);
+		}
+		if (!KickPlainToken(key)) {
+			blog(LOG_INFO, "[spazz-chat] Kick key lookup gave nothing usable (%d), using the built-in key",
+			     status);
+			useFallback();
+			return;
+		}
+		pusherKey = key;
+		pusherCluster = cluster;
+		Connect();
+	});
 }
 
 void SpazzKickChat::Stop()

@@ -49,6 +49,8 @@ private:
 	std::array<QToolButton *, spazzchat::PlatformCount> chips{};
 	std::array<bool, spazzchat::PlatformCount> shown{};
 	std::array<int, spazzchat::PlatformCount> lastState{};
+	/* the last problem shown per platform, so a retry loop doesn't repeat it */
+	std::array<QString, spazzchat::PlatformCount> lastProblem{};
 	QString xTarget;
 
 	SpazzChatModel *model = nullptr;

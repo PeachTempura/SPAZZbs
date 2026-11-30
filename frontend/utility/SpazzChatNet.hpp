@@ -136,7 +136,10 @@ private:
 	QString chatroom;
 	QString chatroomSlug; /* the channel the chatroom id belongs to */
 	QTimer pingTimer;
+	QString pusherKey; /* looked up from Kick; cleared when Kick rejects it */
+	QString pusherCluster;
 	void Connect();
+	void FindPusherKey();
 };
 
 class SpazzRumbleChat : public SpazzChatConnector {
