@@ -1,5 +1,5 @@
 /******************************************************************************
-    SPAZZbs - multistream to Kick, X and Rumble
+    SPAZZbs - multistream to Kick, Twitch, X and Rumble
     Copyright (C) 2026 SPAZZbs contributors
 
     This program is free software: you can redistribute it and/or modify
@@ -37,11 +37,15 @@
 /* What each platform accepts from a shared encoder. A separate encoder is
  * always H.264, CBR, 2 second keyframes, which all of them take.
  *   Kick:   H.264, CBR, up to 8000 kbps, 2 s keyframes, 1080p60
+ *   Twitch: H.264, CBR, up to 6000 kbps, 2 s keyframes; live.twitch.tv/app
+ *           sends you to the closest ingest by itself
  *   X:      H.264, up to 40 Mbps, 3 s keyframes recommended
  *   Rumble: H.264, keyframes every few seconds */
 static const SpazzDestInfo kDests[] = {
 	{"Kick", "SpazzKick", "Kick", "rtmps://fa723fc1b171.global-contribute.live-video.net", 8000, 6000, 2, true,
 	 true},
+	{"Twitch", "SpazzTwitch", "Twitch", "rtmp://live.twitch.tv/app", 6000, 6000, 2, true, true,
+	 "rtmp://live.twitch.tv/app"},
 	{"X", "SpazzX", "X", "rtmps://va.pscp.tv:443/x", 40000, 9000, 3, false, false},
 	{"Rumble", "SpazzRumble", "Rumble", "rtmp://...", 20000, 6000, 4, false, false},
 };
@@ -148,7 +152,11 @@ void SpazzMultistreamSettings::Load(config_t *config)
 	for (Page &pg : pages) {
 		const char *sec = pg.info->section;
 		pg.enable->setChecked(config_get_bool(config, sec, "Enabled"));
-		pg.server->setText(QT_UTF8(config_get_string(config, sec, "Server")));
+		QString server = QT_UTF8(config_get_string(config, sec, "Server"));
+		if (server.isEmpty() && pg.info->defaultServer) {
+			server = QString::fromUtf8(pg.info->defaultServer);
+		}
+		pg.server->setText(server);
 		pg.key->setText(QT_UTF8(config_get_string(config, sec, "Key")));
 		const char *mode = config_get_string(config, sec, "Encoder");
 		int idx = pg.encoder->findData(QT_UTF8(mode && *mode ? mode : "share"));

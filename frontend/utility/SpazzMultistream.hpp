@@ -1,6 +1,6 @@
 /******************************************************************************
-    SPAZZbs - multistream: extra stream outputs that go live on Kick, X and
-    Rumble alongside the main (YouTube) stream, reusing its encoder when
+    SPAZZbs - multistream: extra stream outputs that go live on Kick, Twitch,
+    X and Rumble alongside the main (YouTube) stream, reusing its encoder when
     the platform accepts it.
     Copyright (C) 2026 SPAZZbs contributors
 
@@ -42,6 +42,7 @@ struct SpazzDestInfo {
 	int maxKeyint;    /* seconds; shared encoder must be 1..max */
 	bool exactKeyint; /* must be exactly maxKeyint */
 	bool needCBR;
+	const char *defaultServer = nullptr; /* filled in when the URL is the same for everyone */
 };
 
 /* the Multistream section in Settings > Stream: a tab per platform */

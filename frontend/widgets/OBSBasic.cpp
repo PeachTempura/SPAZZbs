@@ -194,7 +194,7 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	/* Parenting is done there so controls will be deleted alongside controlsDock */
 	controlsDock->setWidget(controls);
 
-	/* SPAZZbs: "Also go live on: Kick X Rumble" right under Start Streaming */
+	/* SPAZZbs: "Also go live on: Kick Twitch X Rumble" right under Start Streaming */
 	spazzMulti = new SpazzMultistream(this);
 	/* and the Sponsors switch for SPONSORCENTER spots */
 	spazzSponsors = new SpazzSponsorSwitch(this);

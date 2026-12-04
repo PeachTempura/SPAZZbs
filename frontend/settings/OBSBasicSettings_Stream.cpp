@@ -93,7 +93,7 @@ void OBSBasicSettings::InitStreamPage()
 	connect(ui->multitrackVideoConfigOverrideEnable, &QCheckBox::toggled, this,
 		&OBSBasicSettings::UpdateMultitrackVideo);
 
-	/* SPAZZbs: extra streams to Kick, X and Rumble, started with the main one */
+	/* SPAZZbs: extra streams to Kick, Twitch, X and Rumble, started with the main one */
 	spazzMulti = new SpazzMultistreamSettings(ui->streamPage);
 	if (QBoxLayout *page = qobject_cast<QBoxLayout *>(ui->streamPage->layout())) {
 		int at = page->count();
