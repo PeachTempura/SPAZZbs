@@ -9,6 +9,12 @@
 #   -WaitPid   SPAZZbs process to wait for before replacing its files
 #   -Shortcut  also put a SPAZZbs shortcut on the desktop
 #   -NoLaunch  don't start SPAZZbs afterwards
+#
+# Safety nets: the download is checked against GitHub's SHA-256, your scenes
+# and settings are copied to %APPDATA%\spazzbs\backup\before-update first
+# (one copy, replaced each time), and if the new build crashes on launch the
+# previous one is put back. Everything it does is written to
+# %APPDATA%\spazzbs\logs\spazzbs-update.log.
 
 param(
 	[Parameter(Mandatory = $true)][string]$AppDir,
@@ -25,6 +31,12 @@ $AssetName = 'SPAZZbs-portable-windows-x64.zip'
 function Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
 
 try { $Host.UI.RawUI.WindowTitle = 'Updating SPAZZbs' } catch {}
+
+$UserData = Join-Path $env:APPDATA 'spazzbs'
+try {
+	New-Item -ItemType Directory -Force -Path (Join-Path $UserData 'logs') | Out-Null
+	Start-Transcript -Path (Join-Path $UserData 'logs\spazzbs-update.log') -Force | Out-Null
+} catch {}
 
 # Windows won't rename a folder that's any program's "current folder", and
 # older SPAZZbs builds started this updater from inside bin\64bit. Step out.
@@ -67,18 +79,76 @@ try {
 
 	Say 'Looking for the newest build...'
 	[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-	$Release = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'SPAZZbs-updater' } `
-		-Uri "https://api.github.com/repos/$Repo/releases/tags/latest"
-	$Asset = $Release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
-	if (-not $Asset) { throw 'The latest release has no portable build yet. Try again in a few minutes.' }
-
-	Say ('Downloading SPAZZbs ({0:N0} MB)...' -f ($Asset.size / 1MB))
-	& curl.exe -L --fail --retry 3 --progress-bar -o $Zip $Asset.browser_download_url
-	if ($LASTEXITCODE -ne 0) {
-		Say 'curl had trouble, trying again another way...' Yellow
-		Invoke-WebRequest -UseBasicParsing -Uri $Asset.browser_download_url -OutFile $Zip
+	# Right after a new build finishes, its files take a minute or two to
+	# upload; wait for them instead of failing.
+	$Asset = $null
+	$ApiOk = $false
+	for ($Try = 1; $Try -le 12 -and -not $Asset; $Try++) {
+		try {
+			$Release = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = 'SPAZZbs-updater' } `
+				-Uri "https://api.github.com/repos/$Repo/releases/tags/latest"
+			$ApiOk = $true
+			$Asset = $Release.assets | Where-Object { $_.name -eq $AssetName -and $_.state -ne 'starter' } |
+				Select-Object -First 1
+		} catch {
+			Say "  GitHub didn't answer ($($_.Exception.Message))" DarkGray
+		}
+		if (-not $Asset) {
+			if ($Try -ge 3 -and -not $ApiOk) { break }
+			Say '  A new build is being published right now; waiting a moment...' Yellow
+			Start-Sleep -Seconds 20
+		}
 	}
-	if ((Get-Item $Zip).Length -ne $Asset.size) { throw 'The download was incomplete. Check your connection and try again.' }
+	if ($Asset) {
+		$Url = $Asset.browser_download_url
+		$Size = [int64]$Asset.size
+		$Sha = if ($Asset.digest -and "$($Asset.digest)" -like 'sha256:*') { "$($Asset.digest)".Substring(7) } else { $null }
+	} elseif (-not $ApiOk) {
+		# GitHub's API is busy or rate limited; the download link itself works
+		Say "  Couldn't ask GitHub for details; downloading directly." Yellow
+		$Url = "https://github.com/$Repo/releases/download/latest/$AssetName"
+		$Size = 0
+		$Sha = $null
+	} else {
+		throw 'The newest build has no download yet. Try again in a few minutes.'
+	}
+
+	# room for the download, the unpacked copy and the install
+	$Need = [Math]::Max($Size, 300MB) * 4
+	foreach ($Where in @($env:TEMP, $AppDir)) {
+		$Drive = $null
+		try { $Drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Where)) } catch {}
+		if ($Drive -and $Drive.IsReady -and $Drive.AvailableFreeSpace -lt $Need) {
+			throw ('Not enough free space on {0} (needs about {1:N1} GB, has {2:N1} GB). Free some space and try again.' -f
+				$Drive.Name, ($Need / 1GB), ($Drive.AvailableFreeSpace / 1GB))
+		}
+	}
+
+	if ($Size -gt 0) { Say ('Downloading SPAZZbs ({0:N0} MB)...' -f ($Size / 1MB)) } else { Say 'Downloading SPAZZbs...' }
+	$Got = $false
+	for ($Try = 1; $Try -le 4 -and -not $Got; $Try++) {
+		# -C - picks up where a dropped download stopped
+		& curl.exe -L --fail --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 -C - --progress-bar -o $Zip $Url
+		$Got = ($LASTEXITCODE -eq 0) -and (Test-Path $Zip) -and ($Size -le 0 -or (Get-Item $Zip).Length -eq $Size)
+		if (-not $Got) {
+			if ((Test-Path $Zip) -and $Size -gt 0 -and (Get-Item $Zip).Length -gt $Size) { Remove-Item $Zip -Force }
+			Say "  The download stopped (attempt $Try), picking it up again..." Yellow
+			Start-Sleep -Seconds 5
+		}
+	}
+	if (-not $Got) {
+		Say '  Trying another way...' Yellow
+		Remove-Item $Zip -Force -ErrorAction SilentlyContinue
+		Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Zip
+	}
+	if ($Size -gt 0 -and (Get-Item $Zip).Length -ne $Size) { throw 'The download was incomplete. Check your connection and try again.' }
+	if ($Sha) {
+		$Have = (Get-FileHash -Algorithm SHA256 -LiteralPath $Zip).Hash
+		if ($Have -ne $Sha.ToUpperInvariant()) {
+			throw 'The download was damaged on the way (its checksum is wrong). Run the update again.'
+		}
+		Say '  Download verified.' DarkGray
+	}
 
 	Say 'Unpacking...'
 	New-Item -ItemType Directory -Force -Path $Stage | Out-Null
@@ -118,6 +188,22 @@ try {
 			if (Test-Path $Cur) { Remove-Item $Cur -Recurse -Force -ErrorAction SilentlyContinue }
 			Rename-Item -Path (Join-Path $AppDir "$Rel.$Tag") -NewName (Split-Path $Rel -Leaf) -ErrorAction SilentlyContinue
 		}
+	}
+
+	# one copy of your scenes, profiles and settings from just before this
+	# update, in case a new build ever changes something you didn't want
+	try {
+		$Backup = Join-Path $UserData 'backup\before-update'
+		if (Test-Path (Join-Path $UserData 'basic')) {
+			Remove-Item $Backup -Recurse -Force -ErrorAction SilentlyContinue
+			New-Item -ItemType Directory -Force -Path $Backup | Out-Null
+			& robocopy.exe (Join-Path $UserData 'basic') (Join-Path $Backup 'basic') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+			Get-ChildItem -Path $UserData -Filter '*.ini' -File -ErrorAction SilentlyContinue |
+				Copy-Item -Destination $Backup -Force -ErrorAction SilentlyContinue
+			Say 'Backed up your scenes and settings.' DarkGray
+		}
+	} catch {
+		Say "  (Couldn't back up your settings: $($_.Exception.Message))" DarkGray
 	}
 
 	Say 'Installing...'
@@ -189,10 +275,6 @@ try {
 				($Busy -join "`n    ") + "`n  Close that program (or restart Windows) and run the update again.")
 		}
 	}
-	foreach ($Rel in $SetAside) {
-		Remove-Item (Join-Path $AppDir "$Rel.$Tag") -Recurse -Force -ErrorAction SilentlyContinue
-	}
-
 	# leftovers from older builds that shipped debug symbols
 	Get-ChildItem -Path $AppDir -Recurse -Filter '*.pdb' -ErrorAction SilentlyContinue |
 		Remove-Item -Force -ErrorAction SilentlyContinue
@@ -210,16 +292,64 @@ try {
 
 	Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
 
-	Say ''
-	Say '  SPAZZbs is up to date.' Green
-	if (-not $NoLaunch) {
-		Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe)
+	function Remove-Old {
+		foreach ($Rel in $SetAside) {
+			Remove-Item (Join-Path $AppDir "$Rel.$Tag") -Recurse -Force -ErrorAction SilentlyContinue
+		}
 	}
-	Start-Sleep -Seconds 3
+
+	if ($NoLaunch) {
+		Remove-Old
+		Say ''
+		Say '  SPAZZbs is up to date.' Green
+		Start-Sleep -Seconds 3
+	} else {
+		# Start the new build and keep the previous one aside until it has
+		# been running for a bit. If it crashes straight away, put the
+		# previous one back so you're never left without a working SPAZZbs.
+		Say 'Starting SPAZZbs...'
+		$Crashes = Join-Path $UserData 'crashes'
+		$Since = Get-Date
+		$Proc = Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe) -PassThru
+		$null = $Proc.Handle # without this, Windows PowerShell never reports the exit code
+		$Failed = $false
+		for ($Tick = 0; $Tick -lt 25; $Tick++) {
+			Start-Sleep -Seconds 1
+			$NewCrash = Get-ChildItem -Path $Crashes -File -ErrorAction SilentlyContinue |
+				Where-Object { $_.LastWriteTime -gt $Since } | Select-Object -First 1
+			if ($NewCrash) { $Failed = $true; break }
+			if ($Proc.HasExited) {
+				$Failed = ($Proc.ExitCode -ne 0)
+				break
+			}
+		}
+		if ($Failed -and $SetAside.Count -gt 0) {
+			Say ''
+			Say "  The new build didn't start properly, so your previous SPAZZbs is being put back..." Yellow
+			try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
+			Get-Process -ErrorAction SilentlyContinue |
+				Where-Object { $_.Path -and $_.Path.StartsWith($AppDir, [StringComparison]::OrdinalIgnoreCase) } |
+				Stop-Process -Force -ErrorAction SilentlyContinue
+			Start-Sleep -Seconds 2
+			Restore-Old $SetAside
+			Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe)
+			Say '  Your previous SPAZZbs is back and running. Let Claude know the update failed to start.' Yellow
+			Say "  (Details: $(Join-Path $UserData 'logs\spazzbs-update.log'))" DarkGray
+			Read-Host '  Press Enter to close'
+		} else {
+			Remove-Old
+			Say ''
+			Say '  SPAZZbs is up to date.' Green
+			Start-Sleep -Seconds 2
+		}
+	}
+	try { Stop-Transcript | Out-Null } catch {}
 } catch {
 	Say ''
 	Say "  Update failed: $($_.Exception.Message)" Red
 	Say '  Your current SPAZZbs was left as it was.'
+	Say "  (Details: $(Join-Path $UserData 'logs\spazzbs-update.log'))" DarkGray
+	try { Stop-Transcript | Out-Null } catch {}
 	Read-Host '  Press Enter to close'
 	exit 1
 }

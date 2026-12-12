@@ -43,6 +43,30 @@
 #endif
 
 static constexpr const char *kLatestRef = "https://api.github.com/repos/PeachTempura/SPAZZbs/git/ref/tags/latest";
+static constexpr const char *kLatestRelease =
+	"https://api.github.com/repos/PeachTempura/SPAZZbs/releases/tags/latest";
+static constexpr const char *kUpdaterScript =
+	"https://raw.githubusercontent.com/PeachTempura/SPAZZbs/master/frontend/data/spazzbs-update.ps1";
+
+/* the "- change" lines between <!--changes--> and <!--/changes--> */
+static QStringList ParseChanges(const std::string &body)
+{
+	QStringList out;
+	const QString text = QString::fromStdString(body);
+	const qsizetype from = text.indexOf(QStringLiteral("<!--changes-->"));
+	const qsizetype to = text.indexOf(QStringLiteral("<!--/changes-->"));
+	if (from < 0 || to <= from) {
+		return out;
+	}
+	const QStringList lines = text.mid(from, to - from).split(QChar('\n'));
+	for (const QString &raw : lines) {
+		QString line = raw.trimmed();
+		if (line.startsWith(QStringLiteral("- "))) {
+			out << line.mid(2).trimmed();
+		}
+	}
+	return out;
+}
 
 SpazzUpdater::SpazzUpdater(QWidget *window_) : QObject(window_), window(window_) {}
 
@@ -78,6 +102,31 @@ void SpazzUpdater::Check(bool manual)
 			error = "GitHub answered " + std::to_string(code);
 		}
 
+		/* a new build is being published right now: the tag is briefly
+		 * missing, which isn't worth a warning */
+		const bool publishing = !ok && code == 404;
+
+		/* what's new, and the newest updater script (both optional) */
+		QStringList changes;
+		QByteArray script;
+		if (ok) {
+			std::string rel, relErr;
+			long relCode = 0;
+			if (GetRemoteFile(kLatestRelease, rel, relErr, &relCode, nullptr, "", nullptr,
+					  {"Accept: application/vnd.github+json"}, nullptr, 15) &&
+			    relCode == 200) {
+				std::string err;
+				json11::Json json = json11::Json::parse(rel, err);
+				changes = ParseChanges(json["body"].string_value());
+			}
+			std::string ps, psErr;
+			long psCode = 0;
+			if (GetRemoteFile(kUpdaterScript, ps, psErr, &psCode, nullptr, "", nullptr, {}, nullptr, 15) &&
+			    psCode == 200 && ps.rfind("# SPAZZbs updater", 0) == 0 && ps.find("param(") != std::string::npos) {
+				script = QByteArray::fromStdString(ps);
+			}
+		}
+
 		/* SPAZZbs may have closed while GitHub was slow to answer */
 		if (!self || QCoreApplication::closingDown() || !qApp) {
 			return;
@@ -86,10 +135,21 @@ void SpazzUpdater::Check(bool manual)
 		QString qerror = QString::fromStdString(error);
 		QMetaObject::invokeMethod(
 			qApp,
-			[self, manual, ok, latest, qerror]() {
-				if (self) {
-					self->CheckDone(manual, ok, latest, qerror);
+			[self, manual, ok, latest, qerror, publishing, changes, script]() {
+				if (!self) {
+					return;
 				}
+				self->changes = changes;
+				if (!script.isEmpty()) {
+					self->freshScript = script;
+				}
+				if (publishing && manual) {
+					self->checking = false;
+					OBSMessageBox::information(self->window, QTStr("SpazzUpdate.Title"),
+								   QTStr("SpazzUpdate.Publishing"));
+					return;
+				}
+				self->CheckDone(manual, ok, latest, qerror);
 			},
 			Qt::QueuedConnection);
 	}).detach();
@@ -147,7 +207,16 @@ void SpazzUpdater::CheckDone(bool manual, bool ok, const QString &latest, const 
 	box.setIcon(QMessageBox::Information);
 	box.setWindowTitle(QTStr("SpazzUpdate.Title"));
 	box.setText(known ? QTStr("SpazzUpdate.Available") : QTStr("SpazzUpdate.Unknown"));
-	box.setInformativeText(QTStr("SpazzUpdate.Explain"));
+	QString explain = QTStr("SpazzUpdate.Explain");
+	if (!changes.isEmpty()) {
+		const QStringList shown = changes.mid(0, 8);
+		const QString bullet = QStringLiteral("\n") + QChar(0x2022) + QStringLiteral(" ");
+		explain += QStringLiteral("\n\n") + QTStr("SpazzUpdate.WhatsNew") + bullet + shown.join(bullet);
+		if (changes.size() > shown.size()) {
+			explain += QStringLiteral("\n") + QTStr("SpazzUpdate.AndMore").arg(changes.size() - shown.size());
+		}
+	}
+	box.setInformativeText(explain);
 	QPushButton *now = box.addButton(QTStr("SpazzUpdate.Now"), QMessageBox::AcceptRole);
 	box.addButton(QTStr("SpazzUpdate.Later"), QMessageBox::RejectRole);
 	box.setDefaultButton(now);
@@ -174,13 +243,26 @@ void SpazzUpdater::StartUpdate()
 		return;
 	}
 
-	/* run a copy, since the update replaces the original */
+	/* run a copy, since the update replaces the original; prefer the newest
+	 * updater from GitHub so its fixes apply to this update too */
 	const QString temp = QDir::toNativeSeparators(QDir::tempPath() + "/spazzbs-update.ps1");
 	QFile::remove(temp);
-	if (!QFile::copy(QString::fromStdString(script), temp)) {
+	bool written = false;
+	if (!freshScript.isEmpty()) {
+		QFile out(temp);
+		if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+			written = out.write(freshScript) == freshScript.size();
+			out.close();
+		}
+		if (!written) {
+			QFile::remove(temp);
+		}
+	}
+	if (!written && !QFile::copy(QString::fromStdString(script), temp)) {
 		OBSMessageBox::warning(window, QTStr("SpazzUpdate.Title"), QTStr("SpazzUpdate.Failed"));
 		return;
 	}
+	blog(LOG_INFO, "[SPAZZbs update] using the %s updater", written ? "newest" : "bundled");
 
 	/* ...\bin\64bit\SPAZZbs.exe -> the folder holding bin, data, core */
 	QDir dir(QCoreApplication::applicationDirPath());

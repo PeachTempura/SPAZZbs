@@ -260,22 +260,72 @@ jobs:
           if ( $LASTEXITCODE -ne 0 ) { throw "Installer build failed" }
 
       # Plain downloads on the Releases page (no extra zip, no sign-in).
+      # The new files go up under temporary names first and are swapped in
+      # at the end, so the download links never disappear while a build is
+      # being published; the tag (what the in-app check looks at) moves last.
       - name: Publish Release 🚀
         if: github.ref_name == 'master'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           $Tag = 'latest'
-          $Notes = "Latest SPAZZbs build from commit ${{ github.sha }}.`n`n" +
+          $Repo = '${{ github.repository }}'
+          $Sha = '${{ github.sha }}'
+          $Out = "${{ github.workspace }}/spazzbs_out"
+          $Files = @('SPAZZbs-Setup.exe', 'SPAZZbs-portable-windows-x64.zip')
+          $Title = 'SPAZZbs (latest build)'
+
+          # what's new since the build that's out now (shown by the updater)
+          $Prev = gh api "repos/$Repo/git/ref/tags/$Tag" --jq '.object.sha' 2>$null
+          $InRange = $false
+          if ( $LASTEXITCODE -eq 0 -and $Prev ) {
+            git merge-base --is-ancestor $Prev $Sha 2>$null
+            $InRange = ($LASTEXITCODE -eq 0)
+          }
+          $Subjects = if ( $InRange ) { git log --first-parent --format=%s "$Prev..$Sha" } else { git log --first-parent --format=%s -12 $Sha }
+          $Changes = @($Subjects | ForEach-Object { ($_ -replace '\s*\[skip ci\]', '').Trim() } | Where-Object { $_ } |
+            Select-Object -First 20 | ForEach-Object { "- $_" }) -join "`n"
+          if ( -not $Changes ) { $Changes = '- Rebuilt with the latest fixes' }
+          $Notes = "## What's new`n<!--changes-->`n$Changes`n<!--/changes-->`n`n" +
+            "Built from commit $Sha.`n`n" +
             "- **SPAZZbs-Setup.exe**: installer with desktop and Start menu icons.`n" +
             "- **SPAZZbs-portable-windows-x64.zip**: no install; unzip and double-click Open SPAZZbs.cmd.`n`n" +
             "Windows may say it protected your PC because the files aren't code-signed: click More info, then Run anyway."
-          gh release delete $Tag --yes --cleanup-tag 2>$null
-          gh release create $Tag `
-            "${{ github.workspace }}/spazzbs_out/SPAZZbs-Setup.exe" `
-            "${{ github.workspace }}/spazzbs_out/SPAZZbs-portable-windows-x64.zip" `
-            --target ${{ github.sha }} --title "SPAZZbs (latest build)" --notes $Notes --latest
-          if ( $LASTEXITCODE -ne 0 ) { throw "Publishing the release failed" }
+
+          gh release view $Tag *> $null
+          if ( $LASTEXITCODE -ne 0 ) {
+            gh release create $Tag ($Files | ForEach-Object { "$Out/$_" }) `
+              --target $Sha --title $Title --notes $Notes --latest
+            if ( $LASTEXITCODE -ne 0 ) { throw "Publishing the release failed" }
+            exit 0
+          }
+
+          $Stage = Join-Path $env:RUNNER_TEMP 'spazzbs-next'
+          New-Item -ItemType Directory -Force $Stage | Out-Null
+          foreach ( $F in $Files ) { Copy-Item "$Out/$F" (Join-Path $Stage "next-$F") -Force }
+          $Uploaded = $false
+          for ( $i = 1; $i -le 3 -and -not $Uploaded; $i++ ) {
+            gh release upload $Tag (Get-ChildItem $Stage).FullName --clobber
+            $Uploaded = ($LASTEXITCODE -eq 0)
+            if ( -not $Uploaded ) { Start-Sleep -Seconds 15 }
+          }
+          if ( -not $Uploaded ) { throw "Uploading the new files failed; the current release was left as it was" }
+
+          $Rel = gh api "repos/$Repo/releases/tags/$Tag" | ConvertFrom-Json
+          foreach ( $F in $Files ) {
+            $New = $Rel.assets | Where-Object name -eq "next-$F" | Select-Object -First 1
+            if ( -not $New ) { throw "next-$F didn't upload" }
+            $Old = $Rel.assets | Where-Object name -eq $F | Select-Object -First 1
+            if ( $Old ) { gh api -X DELETE "repos/$Repo/releases/assets/$($Old.id)" | Out-Null }
+            gh api -X PATCH "repos/$Repo/releases/assets/$($New.id)" -f "name=$F" | Out-Null
+            if ( $LASTEXITCODE -ne 0 ) { throw "Renaming next-$F failed" }
+          }
+
+          gh api -X PATCH "repos/$Repo/git/refs/tags/$Tag" -f "sha=$Sha" -F force=true | Out-Null
+          if ( $LASTEXITCODE -ne 0 ) { throw "Moving the $Tag tag failed" }
+          gh release edit $Tag --target $Sha --title $Title --notes $Notes --latest | Out-Null
+          if ( $LASTEXITCODE -ne 0 ) { throw "Updating the release notes failed" }
 
       # Test branches only; master builds go to the Releases page.
       - name: Upload Installer 📡

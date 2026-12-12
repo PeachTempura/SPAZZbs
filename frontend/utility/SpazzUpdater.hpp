@@ -14,6 +14,8 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QStringList>
+#include <QByteArray>
 
 #include <atomic>
 
@@ -34,6 +36,11 @@ public:
 private:
 	QPointer<QWidget> window;
 	std::atomic<bool> checking{false};
+
+	/* from the newest release: its change list, and the newest updater
+	 * script, so fixes to the updater apply on this very update */
+	QStringList changes;
+	QByteArray freshScript;
 
 	void CheckDone(bool manual, bool ok, const QString &latest, const QString &error);
 	void StartUpdate();
