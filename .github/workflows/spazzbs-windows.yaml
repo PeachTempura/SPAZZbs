@@ -11,7 +11,7 @@ concurrency:
   group: spazzbs-windows-${{ github.ref }}
   cancel-in-progress: true
 env:
-  SPAZZBS_BASE_VERSION: '33.0.1'
+  SPAZZBS_BASE_VERSION: '33.0.3'
 jobs:
   # Turn the visualizer shader into the exact HLSL OBS will compile, using
   # OBS's own effect parser. OBS's stock default.effect goes through the same
@@ -140,6 +140,28 @@ jobs:
             }
             if ( -not $Ok ) { throw "Could not download $($W.Url)" }
             Write-Host "fetched: $Out"
+          }
+
+      # OBS 33.0.3 pins the MSVC 14.44 toolset; the runner has it but not its
+      # ATL headers (needed by the virtual camera), so add them like upstream.
+      - name: Install MSVC 14.44 ATL 🧰
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          if ( Test-Path -Path "$vsPath\VC\Tools\MSVC\14.44*\atlmfc\include\atlbase.h" ) {
+            Write-Host "ATL for 14.44 is already installed"
+            exit 0
+          }
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+          $argList = "modify --installPath `"$vsPath`" --add Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL --quiet --norestart --nocache"
+          for ( $i = 1; $i -le 3; $i++ ) {
+            $proc = Start-Process -FilePath $installer -ArgumentList $argList -Wait -PassThru
+            if ( $proc.ExitCode -in 0, 3010 ) { break }
+            Write-Host "installer attempt $i exited with $($proc.ExitCode), retrying"
+            Start-Sleep -Seconds 20
+          }
+          if ( -not (Test-Path -Path "$vsPath\VC\Tools\MSVC\14.44*\atlmfc\include\atlbase.h") ) {
+            throw "ATL header not found"
           }
 
       # Same as the build-obs action, but the output is saved so errors can
