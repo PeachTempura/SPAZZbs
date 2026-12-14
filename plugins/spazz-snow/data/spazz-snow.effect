@@ -1,0 +1,157 @@
+// SPAZZ Snow: falling snow in layers (far flakes small and slow, near ones
+// big, soft and quick) and a snow pile along the bottom whose shape comes
+// from a height map that spazz-snow.c builds up over time.
+//
+// uv has v = 0 at the top.
+
+uniform float4x4 ViewProj;
+
+uniform texture2d pile_tex; // pile height per column, 0..1 of pile_max
+uniform float2 size;        // output size in pixels
+uniform float t;            // seconds
+uniform float amount;
+uniform float flake_size;
+uniform float fall;
+uniform float wind;
+uniform float sway;
+uniform float softness;
+uniform float sparkle;
+uniform float opacity;
+uniform float pile_max;     // fraction of the height
+uniform float pile_on;
+uniform float3 snow_col;
+uniform float3 shade_col;
+
+sampler_state lin_clamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = v_in.uv;
+	return vert_out;
+}
+
+float2 hash22(float2 p)
+{
+	float3 p3 = frac(float3(p.x, p.y, p.x) * float3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+float hash12(float2 p)
+{
+	float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+/* one layer of flakes; depth 0 = nearest, 1 = farthest. Returns the
+ * flake's coverage in x and a twinkle in y. */
+float2 flake_layer(float2 uv, float depth, float seed)
+{
+	float aspect = size.x / max(size.y, 1.0);
+	float cells = lerp(5.0, 26.0, depth);
+	float speed = fall * lerp(0.3, 0.075, depth);
+	float2 p = float2(uv.x * aspect, uv.y) * cells;
+	/* the field moves down (and with the wind) over time */
+	p.y -= t * speed * cells;
+	p.x -= t * speed * cells * wind * 0.8;
+
+	float2 cell = floor(p);
+	float2 f = p - cell;
+	float2 h = hash22(cell + seed * 37.0);
+	float keep = saturate(amount * lerp(0.32, 0.7, depth));
+	if (hash12(cell + seed * 11.0 + 3.7) > keep)
+		return float2(0.0, 0.0);
+
+	/* where it sits in its cell, fluttering side to side as it falls */
+	float2 c = 0.27 + 0.46 * h;
+	float ph = h.x * 6.2831853 + h.y * 3.1;
+	c.x += sway * 0.17 * sin(t * (0.9 + 1.4 * h.y) + ph);
+	c.y += sway * 0.05 * sin(t * (1.7 + 1.1 * h.x) + ph * 1.7);
+
+	/* radius in cell units, a little different per flake */
+	float r = flake_size * lerp(0.11, 0.075, depth) * (0.7 + 0.6 * h.y);
+	r = min(r, 0.2);
+	float px = cells / max(size.y, 1.0);
+	r = max(r, px * 0.9);
+	float d = length(f - c);
+	/* near flakes are out of focus, so softer */
+	float edge = r * lerp(0.35, 0.9, saturate(softness * (1.2 - depth))) + px;
+	float a = 1.0 - smoothstep(r - edge, r + px, d);
+
+	float tw = step(0.86, hash12(cell + seed * 5.3)) * (0.5 + 0.5 * sin(t * (3.0 + 4.0 * h.x) + ph * 5.0));
+	return float2(a * lerp(1.0, 0.55, depth), tw * a);
+}
+
+float4 PSSnow(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float yb = 1.0 - uv.y;
+	float texel = 1.0 / 512.0;
+	float pxh = 1.0 / max(size.y, 1.0);
+
+	/* the pile */
+	float hc = pile_tex.Sample(lin_clamp, float2(uv.x, 0.5)).r * pile_max * pile_on;
+	float hl = pile_tex.Sample(lin_clamp, float2(uv.x - texel, 0.5)).r * pile_max * pile_on;
+	float hr = pile_tex.Sample(lin_clamp, float2(uv.x + texel, 0.5)).r * pile_max * pile_on;
+	float body = (hc > pxh * 0.5) ? (1.0 - smoothstep(hc - pxh * 1.5, hc + pxh * 0.5, yb)) : 0.0;
+
+	/* light from the upper left: slopes facing it are brighter */
+	float slope = (hr - hl) * size.y / (2.0 * texel * size.x);
+	float lit = saturate(0.82 + 0.25 * slope);
+	float depth_in = saturate((hc - yb) / max(hc, pxh));
+	/* soft blue-grey deeper down, with a fine lumpy texture */
+	float2 gp = uv * size / 5.0;
+	float2 gi = floor(gp);
+	float2 gf = gp - gi;
+	gf = gf * gf * (3.0 - 2.0 * gf);
+	float lump = lerp(lerp(hash12(gi), hash12(gi + float2(1.0, 0.0)), gf.x),
+			  lerp(hash12(gi + float2(0.0, 1.0)), hash12(gi + float2(1.0, 1.0)), gf.x), gf.y);
+	/* slope light only on the surface, not in bands down the whole pile */
+	lit = lerp(lit, 0.9, saturate((hc - yb) / (pxh * 30.0)));
+	float3 pile = lerp(snow_col, shade_col, saturate(depth_in * 0.65 + (lump - 0.5) * 0.12)) * lit;
+	/* a bright crust along the top */
+	pile = lerp(pile, snow_col * 1.06, (1.0 - smoothstep(0.0, pxh * 6.0, hc - yb)) * 0.6);
+	/* glints in the pile */
+	float2 gcell = floor(uv * size / 3.0);
+	float g = step(0.992, hash12(gcell)) * (0.5 + 0.5 * sin(t * 2.5 + hash12(gcell + 7.0) * 30.0));
+	pile += g * sparkle * 0.6 * (1.0 - smoothstep(0.0, pxh * 40.0, hc - yb));
+
+	/* falling flakes, back to front (premultiplied): the far layers go
+	 * behind the pile, the two nearest in front of it */
+	float3 pc = float3(0.0, 0.0, 0.0);
+	float a = 0.0;
+	for (int i = 5; i >= 0; i--) {
+		float depth = float(i) / 5.0;
+		float2 fl = flake_layer(uv, depth, float(i) + 1.0);
+		float3 fc = snow_col * (1.0 + fl.y * sparkle * 0.8);
+		pc = fc * fl.x + pc * (1.0 - fl.x);
+		a = fl.x + a * (1.0 - fl.x);
+		if (i == 2) {
+			pc = pile * body + pc * (1.0 - body);
+			a = body + a * (1.0 - body);
+		}
+	}
+	float3 col = pc / max(a, 0.0001);
+	return float4(saturate(col), saturate(a * opacity));
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSSnow(v_in);
+	}
+}
