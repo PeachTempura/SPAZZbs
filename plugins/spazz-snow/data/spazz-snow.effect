@@ -22,15 +22,26 @@ uniform float pile_on;
 uniform float3 snow_col;
 uniform float3 shade_col;
 
-// snow on things in the scene
-uniform texture2d item_tex;  // the item, drawn into 256x256
-uniform texture2d prof_tex;  // its top outline per column (0..1), 2 = nothing there
-uniform texture2d lpile_tex; // how much snow sits on each column, 0..1
-uniform float4x4 uv2px;      // item uv -> output pixels
-uniform float4x4 px2uv;      // output pixels -> item uv
-uniform float4 rect;         // the area this pass covers: x, y, w, h in pixels
-uniform float ledge_px;      // tallest a cap can get, in pixels
-uniform float stick;         // 0 = slides off slopes easily, 1 = sticks to steep ones
+// snow on things in the scene: the screen is split into LCOLS columns.
+// cmap_tex   = everything that collects snow, drawn small (LCOLS x LROWS)
+// surf_tex   = per column, how far down (px) the first solid surface is
+// state_tex  = per column: x = where its snow sits (px), y = how deep (px),
+//              z = falling speed (px/s), 0 = resting
+uniform texture2d cmap_tex;
+uniform texture2d surf_tex;
+uniform texture2d state_tex;
+uniform float ledges_on;
+uniform float ledge_px;   // the deepest the snow gets on things, px
+uniform float stick;      // 0 = slides off slopes easily, 1 = sticks to steep ones
+uniform float dt;
+uniform float gravity;    // px/s^2
+uniform float fill;       // share of a full cap added this frame
+uniform float reset;
+uniform float lseed;
+
+#define LCOLS 480
+#define LROWS 270
+#define NO_SURFACE 99999.0
 
 #ifdef _D3D11
 #define LOOP [loop]
@@ -110,6 +121,133 @@ float2 flake_layer(float2 uv, float depth, float seed)
 	return float2(a * lerp(1.0, 0.55, depth), tw * a);
 }
 
+/* ---- snow on things ---- */
+
+/* per column: the first solid surface from the top, in px. Needs three
+ * solid rows in a row (about 12 px at 1080p), so thin lines, text and
+ * specks don't catch snow. */
+float4 PSSurface(VertData v_in) : TARGET
+{
+	int c = int(v_in.uv.x * float(LCOLS));
+	float cell = size.y / float(LROWS);
+	float top = NO_SURFACE;
+	LOOP for (int j = 0; j < LROWS - 2; j++) {
+		if (top > NO_SURFACE - 1.0) {
+			float a0 = cmap_tex.Load(int3(c, j, 0)).a;
+			float a1 = cmap_tex.Load(int3(c, j + 1, 0)).a;
+			float a2 = cmap_tex.Load(int3(c, j + 2, 0)).a;
+			if (a0 > 0.5 && a1 > 0.5 && a2 > 0.5)
+				top = float(j) * cell;
+		}
+	}
+	return float4(top, top, top, 1.0);
+}
+
+float surf_at(int c)
+{
+	return surf_tex.Load(int3(clamp(c, 0, LCOLS - 1), 0, 0)).r;
+}
+
+float4 state_at(int c)
+{
+	return state_tex.Load(int3(clamp(c, 0, LCOLS - 1), 0, 0));
+}
+
+float vnoise1(float x)
+{
+	float i = floor(x);
+	float f = x - i;
+	f = f * f * (3.0 - 2.0 * f);
+	return lerp(hash12(float2(i, lseed)), hash12(float2(i + 1.0, lseed)), f);
+}
+
+/* one step of each column's snow: rest on the surface and build up, get
+ * pushed up when the surface rises a little, and fall when what held it
+ * moves away, changes shape or disappears */
+float4 PSState(VertData v_in) : TARGET
+{
+	int c = int(v_in.uv.x * float(LCOLS));
+	float G = surf_at(c);
+	bool none = G > NO_SURFACE - 1.0;
+	/* with nothing under it, snow falls off the bottom (into the pile) */
+	float floor_px = none ? size.y + 40.0 : G;
+
+	float4 st = state_at(c);
+	float Y = st.x;
+	float S = st.y;
+	float V = st.z;
+	if (reset > 0.5 || !(Y > -1.0e6 && Y < 1.0e6) || !(S >= 0.0 && S < 1.0e5)) {
+		Y = floor_px;
+		S = 0.0;
+		V = 0.0;
+	}
+
+	if (floor_px < Y - size.y * 0.25) {
+		/* something appeared far above this snow and hides it: start over on top */
+		Y = floor_px;
+		S = 0.0;
+		V = 0.0;
+	} else if (floor_px <= Y + 0.5) {
+		/* resting, or pushed up (a bounce, something moving up) */
+		Y = floor_px;
+		V = 0.0;
+	} else {
+		/* nothing holding it any more: it falls */
+		V = max(V, 1.0) + gravity * dt;
+		Y = min(Y + V * dt, floor_px);
+		if (Y >= floor_px)
+			V = 0.0;
+	}
+	if (none && Y >= size.y)
+		S = 0.0;
+
+	if (V == 0.0 && !none) {
+		float cw = size.x / float(LCOLS);
+		float gl = surf_at(c - 2);
+		float gr = surf_at(c + 2);
+		gl = gl > NO_SURFACE - 1.0 ? G + 400.0 : gl;
+		gr = gr > NO_SURFACE - 1.0 ? G + 400.0 : gr;
+		float slope = max(abs(G - gl), abs(gr - G)) / (2.0 * cw);
+		float steep = lerp(0.35, 2.6, stick);
+		float hold = 1.0 - smoothstep(steep * 0.55, steep, slope);
+
+		/* rounded ends where the surface stops or steps */
+		float support = 0.0;
+		for (int k = 1; k <= 6; k++) {
+			float lim = 4.0 + 3.0 * float(k);
+			support += (abs(surf_at(c - k) - G) < lim ? 1.0 : 0.0) + (abs(surf_at(c + k) - G) < lim ? 1.0 : 0.0);
+		}
+		support = support / 12.0;
+
+		float shape = 0.65 + 0.35 * vnoise1(float(c) * 0.06);
+		float cap = ledge_px * shape * hold * sqrt(saturate(support * 1.15));
+		if (S < cap) {
+			float room = 1.0 - pow(saturate(S / max(cap, 0.001)), 3.0);
+			S = min(cap, S + fill * ledge_px * max(room, 0.05));
+		} else {
+			/* more than this spot can hold: the extra slides off */
+			S = max(cap, S - dt * ledge_px * 0.8);
+		}
+
+		/* settle into resting neighbours at the same height */
+		float4 a = state_at(c - 1);
+		float4 b = state_at(c + 1);
+		float n = 0.0;
+		float sum = 0.0;
+		if (a.z == 0.0 && abs(a.x - Y) < 3.0) {
+			sum += a.y;
+			n += 1.0;
+		}
+		if (b.z == 0.0 && abs(b.x - Y) < 3.0) {
+			sum += b.y;
+			n += 1.0;
+		}
+		if (n > 0.0)
+			S += min(dt * 3.0, 0.3) * (sum / n - S);
+	}
+	return float4(Y, max(S, 0.0), V, 1.0);
+}
+
 float4 PSSnow(VertData v_in) : TARGET
 {
 	float2 uv = v_in.uv;
@@ -144,6 +282,49 @@ float4 PSSnow(VertData v_in) : TARGET
 	float g = step(0.992, hash12(gcell)) * (0.5 + 0.5 * sin(t * 2.5 + hash12(gcell + 7.0) * 30.0));
 	pile += g * sparkle * 0.6 * (1.0 - smoothstep(0.0, pxh * 40.0, hc - yb));
 
+	/* snow on things: resting on their tops, or falling in clumps */
+	float lbody = 0.0;
+	float3 lcol = snow_col;
+	if (ledges_on > 0.5) {
+		float cx = uv.x * float(LCOLS) - 0.5;
+		int c0 = int(floor(cx));
+		float fx = cx - floor(cx);
+		float4 A = state_at(c0);
+		float4 B = state_at(c0 + 1);
+		bool same = abs(A.x - B.x) < 6.0 && ((A.z == 0.0) == (B.z == 0.0));
+		float4 L = same ? lerp(A, B, fx) : (fx < 0.5 ? A : B);
+		float py = uv.y * size.y;
+		float d = L.x - py;
+		float Sd = L.y;
+		/* falling snow breaks into clumps that spread out (some trail
+		 * behind) the faster it goes */
+		bool falling = L.z > 0.0;
+		float cs = max(8.0, ledge_px * 0.7);
+		float spread = falling ? min(L.z * 0.06, Sd * 5.0 + 40.0) : 0.0;
+		float reach = falling ? Sd + spread + cs * 2.0 : Sd + 1.5;
+		if (Sd > 0.75 && d > -2.0 - cs && d < reach) {
+			if (falling) {
+				float colx = floor(uv.x * size.x / cs);
+				float lag = hash12(float2(colx, 5.0 + floor(L.x / 300.0))) * spread;
+				float2 q = float2(uv.x * size.x / cs, (lag - d) / cs);
+				float2 qi = floor(q);
+				float2 qf = q - qi;
+				float h1 = hash12(qi + float2(17.0, 3.0));
+				float2 ctr = 0.5 + 0.3 * (hash22(qi + 9.0) - 0.5) + float2(0.1 * sin(t * 6.0 + h1 * 30.0), 0.0);
+				float blob = 1.0 - smoothstep(0.2 + 0.14 * h1, 0.36 + 0.1 * h1, length(qf - ctr));
+				float rows = ceil(Sd / cs);
+				float in_band = (qi.y <= 0.0 && qi.y >= -rows) ? 1.0 : 0.0;
+				lbody = blob * step(0.35, h1) * in_band;
+			} else {
+				lbody = (1.0 - smoothstep(Sd - 1.0, Sd + 0.5, d)) * smoothstep(-2.0, -0.5, d);
+			}
+			float low = 1.0 - saturate(d / max(Sd, 1.0));
+			lcol = lerp(snow_col, shade_col, saturate(low * 0.45 + (lump - 0.5) * 0.12));
+			lcol = lerp(lcol, snow_col * 1.06, (1.0 - smoothstep(0.0, 3.0, Sd - d)) * 0.5);
+			lcol += g * sparkle * 0.6;
+		}
+	}
+
 	/* falling flakes, back to front (premultiplied): the far layers go
 	 * behind the pile, the two nearest in front of it */
 	float3 pc = float3(0.0, 0.0, 0.0);
@@ -157,119 +338,29 @@ float4 PSSnow(VertData v_in) : TARGET
 		if (i == 2) {
 			pc = pile * body + pc * (1.0 - body);
 			a = body + a * (1.0 - body);
+			pc = lcol * lbody + pc * (1.0 - lbody);
+			a = lbody + a * (1.0 - lbody);
 		}
 	}
 	float3 col = pc / max(a, 0.0001);
 	return float4(saturate(col), saturate(a * opacity));
 }
 
-/* one pixel per column: how far down the first solid pixel is */
-float4 PSProfile(VertData v_in) : TARGET
-{
-	int x = int(v_in.uv.x * 256.0);
-	float top = 2.0;
-	LOOP for (int j = 0; j < 256; j++) {
-		float a = item_tex.Load(int3(x, j, 0)).a;
-		if (top > 1.5 && a > 0.5)
-			top = (float(j) + 0.5) / 256.0;
-	}
-	return float4(top, top, top, 1.0);
-}
-
-float prof_at(float u)
-{
-	/* nothing outside the item */
-	if (u < 0.0 || u > 1.0)
-		return 2.0;
-	return prof_tex.Sample(lin_clamp, float2(u, 0.5)).r;
-}
-
-/* the snow cap sitting on an item's outline */
-float4 PSLedge(VertData v_in) : TARGET
-{
-	float2 P = rect.xy + v_in.uv * rect.zw;
-	float u = mul(float4(P, 0.0, 1.0), px2uv).x;
-	if (u < 0.0 || u > 1.0)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float vt = prof_at(u);
-	if (vt > 1.01)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	/* the surface under this pixel, and its neighbours for the slope */
-	float du = 1.5 / 256.0;
-	float vl = prof_at(u - du);
-	float vr = prof_at(u + du);
-	vl = vl > 1.01 ? vt : vl;
-	vr = vr > 1.01 ? vt : vr;
-	float2 S = mul(float4(u, vt, 0.0, 1.0), uv2px).xy;
-	float2 SL = mul(float4(u - du, vl, 0.0, 1.0), uv2px).xy;
-	float2 SR = mul(float4(u + du, vr, 0.0, 1.0), uv2px).xy;
-	float slope = (SR.y - SL.y) / max(abs(SR.x - SL.x), 0.001);
-	/* and over a wider span, so tips and near-vertical edges don't keep
-	 * thin slivers of snow */
-	float dw = 5.0 / 256.0;
-	float wl = prof_at(u - dw);
-	float wr = prof_at(u + dw);
-	wl = wl > 1.01 ? vt + 0.5 : wl;
-	wr = wr > 1.01 ? vt + 0.5 : wr;
-	float2 WL = mul(float4(u - dw, wl, 0.0, 1.0), uv2px).xy;
-	float2 WR = mul(float4(u + dw, wr, 0.0, 1.0), uv2px).xy;
-	float wide = max(abs(S.y - WL.y) / max(abs(S.x - WL.x), 0.001), abs(WR.y - S.y) / max(abs(WR.x - S.x), 0.001));
-	slope = max(abs(slope), wide * 0.75);
-	/* snow slides off steep slopes */
-	float steep = lerp(0.35, 2.6, stick);
-	float hold = 1.0 - smoothstep(steep * 0.55, steep, abs(slope));
-
-	/* rounded ends where the surface stops */
-	float edge = 0.0;
-	for (int k = 1; k <= 6; k++) {
-		float o = float(k) * 0.012;
-		edge += (prof_at(u - o) < 1.01 ? 1.0 : 0.0) + (prof_at(u + o) < 1.01 ? 1.0 : 0.0);
-	}
-	edge = edge / 12.0;
-	float round_end = sqrt(saturate(edge * 1.15));
-
-	float H = lpile_tex.Sample(lin_clamp, float2(u, 0.5)).r * ledge_px * hold * round_end;
-	if (H < 0.5)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	/* pixels above the surface (output y grows downward) */
-	float d = S.y - P.y;
-	float a = (1.0 - smoothstep(H - 1.0, H + 0.5, d)) * smoothstep(-2.5, -0.5, d);
-	if (a <= 0.0)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	float2 gp = P / 4.0;
-	float2 gi = floor(gp);
-	float2 gf = gp - gi;
-	gf = gf * gf * (3.0 - 2.0 * gf);
-	float lump = lerp(lerp(hash12(gi), hash12(gi + float2(1.0, 0.0)), gf.x),
-			  lerp(hash12(gi + float2(0.0, 1.0)), hash12(gi + float2(1.0, 1.0)), gf.x), gf.y);
-	float low = 1.0 - saturate(d / max(H, 1.0));
-	float3 col = lerp(snow_col, shade_col, saturate(low * 0.45 + (lump - 0.5) * 0.12));
-	/* bright crust on top */
-	col = lerp(col, snow_col * 1.06, (1.0 - smoothstep(0.0, 3.0, H - d)) * 0.5);
-	float2 gc = floor(P / 3.0);
-	float g = step(0.985, hash12(gc + 17.0)) * (0.5 + 0.5 * sin(t * 2.3 + hash12(gc) * 30.0));
-	col += g * sparkle * 0.6;
-	return float4(saturate(col), a * opacity);
-}
-
-technique Profile
+technique Surface
 {
 	pass
 	{
 		vertex_shader = VSDefault(v_in);
-		pixel_shader  = PSProfile(v_in);
+		pixel_shader  = PSSurface(v_in);
 	}
 }
 
-technique Ledge
+technique State
 {
 	pass
 	{
 		vertex_shader = VSDefault(v_in);
-		pixel_shader  = PSLedge(v_in);
+		pixel_shader  = PSState(v_in);
 	}
 }
 

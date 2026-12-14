@@ -16,12 +16,14 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 
-/* Snow also piles up on the things in the scene below this source: each
- * one is drawn into a small 256x256 texture every frame, the Profile pass
- * finds its top outline per column (so a PNGtuber gets snow on its head
- * and shoulders, a window on its top edge), and a cap of snow grows on
- * that outline in the item's own coordinates, so it moves, bounces and
- * scales with it. Steep slopes shed the snow.
+/* Snow also piles up on the things in the scene below this source. Each
+ * frame they're drawn small into one map of the screen (LCOLS x LROWS);
+ * the Surface pass finds, per column, the first solid surface from the top
+ * (a PNGtuber's head, a window's top edge), and the State pass moves each
+ * column's snow: it rests and builds up on that surface, gets nudged up
+ * when the surface rises a little (a bounce), and falls, breaking into
+ * clumps, when what held it moves away, changes or disappears. The state
+ * lives on the GPU in two 1-pixel-tall float textures that take turns.
  *
  * The flakes are drawn entirely in the shader. The pile is a row of
  * PILE_N column heights that grows a little every frame: each column
@@ -52,8 +54,9 @@ OBS_MODULE_USE_DEFAULT_LOCALE("spazz-snow", "en-US")
 #define PILE_N 512
 #define SHAPE_WAVES 5
 #define LEDGE_MAX 16
-#define LEDGE_N 256
 #define LEDGE_RES 256
+#define LCOLS 480
+#define LROWS 270
 #define ITEMS_MAX 64
 
 /* snow on one thing in the scene */
@@ -65,12 +68,7 @@ struct ledge {
 	struct obs_sceneitem_crop crop;
 	uint32_t cx, cy;
 	float x0, y0, x1, y1; /* its box in output pixels */
-	gs_texrender_t *tr, *prof;
-	gs_texture_t *pile;
-	float h[LEDGE_N];
-	float shape[LEDGE_N];
-	uint16_t up[LEDGE_N];
-	bool dirty;
+	gs_texrender_t *tr;
 };
 
 struct spazz_snow {
@@ -79,7 +77,8 @@ struct spazz_snow {
 	gs_effect_t *effect;
 	gs_eparam_t *p_pile, *p_size, *p_t, *p_amount, *p_flake, *p_fall, *p_wind, *p_sway, *p_soft, *p_sparkle,
 		*p_opacity, *p_pile_max, *p_pile_on, *p_snow_col, *p_shade_col;
-	gs_eparam_t *p_item, *p_prof, *p_lpile, *p_uv2px, *p_px2uv, *p_rect, *p_ledge_px, *p_stick;
+	gs_eparam_t *p_cmap, *p_surf, *p_state, *p_ledges_on, *p_ledge_px, *p_stick, *p_dt, *p_gravity, *p_fill,
+		*p_reset, *p_lseed;
 	gs_texture_t *pile_tex;
 
 	/* settings */
@@ -105,6 +104,11 @@ struct spazz_snow {
 	obs_weak_source_t *scene_weak;
 	float scan_timer;
 	struct ledge ledges[LEDGE_MAX];
+	gs_texrender_t *cmap, *surf, *state[2];
+	int cur;
+	bool state_reset;
+	float frame_dt;
+	float lseed;
 };
 
 static float clampf(float v, float lo, float hi)
@@ -196,51 +200,6 @@ static void grow_pile(struct spazz_snow *s, float dt)
 		s->h[i] += k * 0.5f * (left + right - 2.0f * s->h[i]);
 	}
 	s->dirty = true;
-}
-
-static void ledge_reset(struct spazz_snow *s, struct ledge *l)
-{
-	const float f1 = 1.5f + 2.5f * rand01(&s->seed), f2 = 5.0f + 5.0f * rand01(&s->seed);
-	const float p1 = 6.2831853f * rand01(&s->seed), p2 = 6.2831853f * rand01(&s->seed);
-	for (int i = 0; i < LEDGE_N; i++) {
-		const float x = (float)i / (float)(LEDGE_N - 1);
-		l->shape[i] = clampf(0.5f + 0.3f * sinf(6.2831853f * f1 * x + p1) + 0.2f * sinf(6.2831853f * f2 * x + p2),
-				     0.0f, 1.0f);
-		l->h[i] = 0.0f;
-	}
-	l->dirty = true;
-}
-
-static void grow_ledges(struct spazz_snow *s, float dt)
-{
-	if (!s->ledges_on || s->amount <= 0.0f) {
-		return;
-	}
-	/* a minute and a half to a full cap at 1x */
-	const float fill = dt * s->amount * s->ledge_speed / 90.0f;
-	const float k = clampf(0.12f * dt * 60.0f, 0.0f, 0.4f);
-	for (int n = 0; n < LEDGE_MAX; n++) {
-		struct ledge *l = &s->ledges[n];
-		if (!l->active) {
-			continue;
-		}
-		for (int i = 0; i < LEDGE_N; i++) {
-			const float cap = 0.65f + 0.35f * l->shape[i];
-			float v = l->h[i];
-			if (v < cap) {
-				const float room = 1.0f - powf(v / cap, 3.0f);
-				l->h[i] = fminf(cap, v + fill * fmaxf(room, 0.05f));
-			}
-		}
-		float prev = l->h[0];
-		for (int i = 0; i < LEDGE_N; i++) {
-			const float left = prev;
-			const float right = l->h[i < LEDGE_N - 1 ? i + 1 : i];
-			prev = l->h[i];
-			l->h[i] += k * 0.5f * (left + right - 2.0f * l->h[i]);
-		}
-		l->dirty = true;
-	}
 }
 
 /* ---- the scene this snow is in ---- */
@@ -424,7 +383,6 @@ static struct ledge *ledge_for(struct spazz_snow *s, int64_t id)
 		if (!l->active && !l->src) {
 			l->id = id;
 			l->active = true;
-			ledge_reset(s, l);
 			return l;
 		}
 	}
@@ -709,16 +667,21 @@ static void *snow_create(obs_data_t *settings, obs_source_t *source)
 		s->p_pile_on = gs_effect_get_param_by_name(s->effect, "pile_on");
 		s->p_snow_col = gs_effect_get_param_by_name(s->effect, "snow_col");
 		s->p_shade_col = gs_effect_get_param_by_name(s->effect, "shade_col");
-		s->p_item = gs_effect_get_param_by_name(s->effect, "item_tex");
-		s->p_prof = gs_effect_get_param_by_name(s->effect, "prof_tex");
-		s->p_lpile = gs_effect_get_param_by_name(s->effect, "lpile_tex");
-		s->p_uv2px = gs_effect_get_param_by_name(s->effect, "uv2px");
-		s->p_px2uv = gs_effect_get_param_by_name(s->effect, "px2uv");
-		s->p_rect = gs_effect_get_param_by_name(s->effect, "rect");
+		s->p_cmap = gs_effect_get_param_by_name(s->effect, "cmap_tex");
+		s->p_surf = gs_effect_get_param_by_name(s->effect, "surf_tex");
+		s->p_state = gs_effect_get_param_by_name(s->effect, "state_tex");
+		s->p_ledges_on = gs_effect_get_param_by_name(s->effect, "ledges_on");
 		s->p_ledge_px = gs_effect_get_param_by_name(s->effect, "ledge_px");
 		s->p_stick = gs_effect_get_param_by_name(s->effect, "stick");
+		s->p_dt = gs_effect_get_param_by_name(s->effect, "dt");
+		s->p_gravity = gs_effect_get_param_by_name(s->effect, "gravity");
+		s->p_fill = gs_effect_get_param_by_name(s->effect, "fill");
+		s->p_reset = gs_effect_get_param_by_name(s->effect, "reset");
+		s->p_lseed = gs_effect_get_param_by_name(s->effect, "lseed");
 	}
 	pthread_mutex_init(&s->scene_mutex, NULL);
+	s->state_reset = true;
+	s->lseed = (float)(next_rand(&s->seed) % 997);
 
 	snow_update(s, settings);
 	new_pile(s);
@@ -733,9 +696,11 @@ static void snow_destroy(void *data)
 	gs_texture_destroy(s->pile_tex);
 	for (int n = 0; n < LEDGE_MAX; n++) {
 		gs_texrender_destroy(s->ledges[n].tr);
-		gs_texrender_destroy(s->ledges[n].prof);
-		gs_texture_destroy(s->ledges[n].pile);
 	}
+	gs_texrender_destroy(s->cmap);
+	gs_texrender_destroy(s->surf);
+	gs_texrender_destroy(s->state[0]);
+	gs_texrender_destroy(s->state[1]);
 	obs_leave_graphics();
 	for (int n = 0; n < LEDGE_MAX; n++) {
 		obs_source_release(s->ledges[n].src);
@@ -767,9 +732,7 @@ static void snow_tick(void *data, float seconds)
 
 	if (os_atomic_set_long(&s->clear_req, 0)) {
 		new_pile(s);
-		for (int n = 0; n < LEDGE_MAX; n++) {
-			ledge_reset(s, &s->ledges[n]);
-		}
+		s->state_reset = true;
 	}
 
 	/* nothing to do while it isn't being shown anywhere */
@@ -790,25 +753,18 @@ static void snow_tick(void *data, float seconds)
 		find_scene(s);
 	}
 	scan_items(s);
-	grow_ledges(s, dt);
+	s->frame_dt += dt;
 }
 
-/* draws an item into its 256x256 texture and finds its top outline */
-static void ledge_capture(struct spazz_snow *s, struct ledge *l)
+/* draws an item into its 256x256 texture (crop applied) */
+static void ledge_capture(struct ledge *l)
 {
 	if (!l->tr) {
 		l->tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		if (!l->tr) {
+			return;
+		}
 	}
-	if (!l->prof) {
-		l->prof = gs_texrender_create(GS_R16F, GS_ZS_NONE);
-	}
-	if (!l->pile) {
-		l->pile = gs_texture_create(LEDGE_N, 1, GS_R16, 1, NULL, GS_DYNAMIC);
-	}
-	if (!l->tr || !l->prof || !l->pile) {
-		return;
-	}
-
 	struct vec4 clear;
 	vec4_zero(&clear);
 	gs_texrender_reset(l->tr);
@@ -822,62 +778,111 @@ static void ledge_capture(struct spazz_snow *s, struct ledge *l)
 		gs_blend_state_pop();
 		gs_texrender_end(l->tr);
 	}
-
-	gs_texrender_reset(l->prof);
-	if (gs_texrender_begin(l->prof, LEDGE_N, 1)) {
-		gs_ortho(0.0f, (float)LEDGE_N, 0.0f, 1.0f, -100.0f, 100.0f);
-		gs_blend_state_push();
-		gs_enable_blending(false);
-		gs_effect_set_texture(s->p_item, gs_texrender_get_texture(l->tr));
-		while (gs_effect_loop(s->effect, "Profile")) {
-			gs_draw_sprite(NULL, 0, LEDGE_N, 1);
-		}
-		gs_blend_state_pop();
-		gs_texrender_end(l->prof);
-	}
-
-	if (l->dirty) {
-		for (int i = 0; i < LEDGE_N; i++) {
-			l->up[i] = (uint16_t)lrintf(clampf(l->h[i], 0.0f, 1.0f) * 65535.0f);
-		}
-		gs_texture_set_image(l->pile, (const uint8_t *)l->up, LEDGE_N * sizeof(uint16_t), false);
-		l->dirty = false;
-	}
 }
 
-static void ledge_draw(struct spazz_snow *s, struct ledge *l)
+static void set_ledge_params(struct spazz_snow *s, float dt, bool reset)
 {
-	const float cap_px = s->ledge_height * (float)s->height;
-	const float x0 = floorf(fmaxf(l->x0 - 6.0f, 0.0f));
-	const float x1 = ceilf(fminf(l->x1 + 6.0f, (float)s->width));
-	const float y0 = floorf(fmaxf(l->y0 - cap_px * 1.3f - 6.0f, 0.0f));
-	const float y1 = ceilf(fminf(l->y1, (float)s->height));
-	if (x1 - x0 < 1.0f || y1 - y0 < 1.0f) {
-		return;
-	}
-	const uint32_t w = (uint32_t)(x1 - x0), h = (uint32_t)(y1 - y0);
-
-	struct vec4 rect;
-	vec4_set(&rect, x0, y0, (float)w, (float)h);
-	gs_effect_set_texture(s->p_prof, gs_texrender_get_texture(l->prof));
-	gs_effect_set_texture(s->p_lpile, l->pile);
-	gs_effect_set_matrix4(s->p_uv2px, &l->uv2px);
-	gs_effect_set_matrix4(s->p_px2uv, &l->px2uv);
-	gs_effect_set_vec4(s->p_rect, &rect);
-	gs_effect_set_float(s->p_ledge_px, cap_px);
+	struct vec2 size;
+	vec2_set(&size, (float)s->width, (float)s->height);
+	gs_effect_set_vec2(s->p_size, &size);
+	gs_effect_set_float(s->p_ledge_px, s->ledge_height * (float)s->height);
 	gs_effect_set_float(s->p_stick, s->ledge_stick);
-	gs_effect_set_float(s->p_t, (float)s->t);
-	gs_effect_set_float(s->p_sparkle, s->sparkle);
-	gs_effect_set_float(s->p_opacity, s->opacity);
-	gs_effect_set_vec3(s->p_snow_col, &s->snow_col);
-	gs_effect_set_vec3(s->p_shade_col, &s->shade_col);
+	gs_effect_set_float(s->p_dt, dt);
+	/* a little over two screen heights per second squared */
+	gs_effect_set_float(s->p_gravity, 2.2f * (float)s->height);
+	/* a full cap in about a minute and a half at 1x */
+	gs_effect_set_float(s->p_fill, dt * s->amount * s->ledge_speed / 90.0f);
+	gs_effect_set_float(s->p_reset, reset ? 1.0f : 0.0f);
+	gs_effect_set_float(s->p_lseed, s->lseed);
+}
 
-	gs_matrix_push();
-	gs_matrix_translate3f(x0, y0, 0.0f);
-	while (gs_effect_loop(s->effect, "Ledge")) {
-		gs_draw_sprite(NULL, 0, w, h);
+/* merges everything that collects snow into one small map of the screen,
+ * finds the surfaces, and moves the snow on them one step */
+static bool ledges_step(struct spazz_snow *s)
+{
+	if (!s->cmap) {
+		s->cmap = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		s->surf = gs_texrender_create(GS_R32F, GS_ZS_NONE);
+		s->state[0] = gs_texrender_create(GS_RGBA32F, GS_ZS_NONE);
+		s->state[1] = gs_texrender_create(GS_RGBA32F, GS_ZS_NONE);
 	}
-	gs_matrix_pop();
+	if (!s->cmap || !s->surf || !s->state[0] || !s->state[1]) {
+		return false;
+	}
+
+	for (int n = 0; n < LEDGE_MAX; n++) {
+		if (s->ledges[n].active && s->ledges[n].src) {
+			ledge_capture(&s->ledges[n]);
+		}
+	}
+
+	struct vec4 clear;
+	vec4_zero(&clear);
+	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *image = gs_effect_get_param_by_name(def, "image");
+	gs_texrender_reset(s->cmap);
+	if (gs_texrender_begin(s->cmap, LCOLS, LROWS)) {
+		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+		gs_ortho(0.0f, (float)s->width, 0.0f, (float)s->height, -100.0f, 100.0f);
+		gs_blend_state_push();
+		gs_reset_blend_state();
+		for (int n = 0; n < LEDGE_MAX; n++) {
+			struct ledge *l = &s->ledges[n];
+			if (!l->active || !l->src || !l->tr) {
+				continue;
+			}
+			gs_texture_t *tex = gs_texrender_get_texture(l->tr);
+			if (!tex) {
+				continue;
+			}
+			gs_matrix_push();
+			gs_matrix_mul(&l->uv2px);
+			gs_effect_set_texture(image, tex);
+			while (gs_effect_loop(def, "Draw")) {
+				gs_draw_sprite(tex, 0, 1, 1);
+			}
+			gs_matrix_pop();
+		}
+		gs_blend_state_pop();
+		gs_texrender_end(s->cmap);
+	}
+
+	const float dt = clampf(s->frame_dt, 0.0f, 0.1f);
+	s->frame_dt = 0.0f;
+	const bool reset = s->state_reset;
+	s->state_reset = false;
+
+	gs_blend_state_push();
+	gs_enable_blending(false);
+
+	gs_texrender_reset(s->surf);
+	if (gs_texrender_begin(s->surf, LCOLS, 1)) {
+		gs_ortho(0.0f, (float)LCOLS, 0.0f, 1.0f, -100.0f, 100.0f);
+		set_ledge_params(s, dt, reset);
+		gs_effect_set_texture(s->p_cmap, gs_texrender_get_texture(s->cmap));
+		while (gs_effect_loop(s->effect, "Surface")) {
+			gs_draw_sprite(NULL, 0, LCOLS, 1);
+		}
+		gs_texrender_end(s->surf);
+	}
+
+	const int next = s->cur ^ 1;
+	gs_texrender_reset(s->state[next]);
+	if (gs_texrender_begin(s->state[next], LCOLS, 1)) {
+		gs_ortho(0.0f, (float)LCOLS, 0.0f, 1.0f, -100.0f, 100.0f);
+		gs_texture_t *prev = gs_texrender_get_texture(s->state[s->cur]);
+		set_ledge_params(s, dt, reset || !prev);
+		gs_effect_set_texture(s->p_surf, gs_texrender_get_texture(s->surf));
+		gs_effect_set_texture(s->p_state, prev);
+		while (gs_effect_loop(s->effect, "State")) {
+			gs_draw_sprite(NULL, 0, LCOLS, 1);
+		}
+		gs_texrender_end(s->state[next]);
+		s->cur = next;
+	}
+
+	gs_blend_state_pop();
+	return gs_texrender_get_texture(s->state[s->cur]) != NULL;
 }
 
 static void snow_render(void *data, gs_effect_t *unused)
@@ -896,14 +901,8 @@ static void snow_render(void *data, gs_effect_t *unused)
 		s->dirty = false;
 	}
 
-	/* each thing that collects snow: its current outline */
-	if (s->ledges_on) {
-		for (int n = 0; n < LEDGE_MAX; n++) {
-			if (s->ledges[n].active && s->ledges[n].src) {
-				ledge_capture(s, &s->ledges[n]);
-			}
-		}
-	}
+	/* snow on things: where it sits and how it moves this frame */
+	const bool ledges = s->ledges_on && ledges_step(s);
 
 	struct vec2 size;
 	vec2_set(&size, (float)s->width, (float)s->height);
@@ -931,19 +930,12 @@ static void snow_render(void *data, gs_effect_t *unused)
 	gs_effect_set_float(s->p_pile_on, s->pile_on ? 1.0f : 0.0f);
 	gs_effect_set_vec3(s->p_snow_col, &s->snow_col);
 	gs_effect_set_vec3(s->p_shade_col, &s->shade_col);
+	gs_effect_set_float(s->p_ledges_on, ledges ? 1.0f : 0.0f);
+	gs_effect_set_texture(s->p_state, ledges ? gs_texrender_get_texture(s->state[s->cur]) : NULL);
+	set_ledge_params(s, 0.0f, false);
 
 	while (gs_effect_loop(s->effect, "Draw")) {
 		gs_draw_sprite(NULL, 0, s->width, s->height);
-	}
-
-	/* snow sitting on things */
-	if (s->ledges_on) {
-		for (int n = 0; n < LEDGE_MAX; n++) {
-			struct ledge *l = &s->ledges[n];
-			if (l->active && l->src && l->tr && l->prof && l->pile) {
-				ledge_draw(s, l);
-			}
-		}
 	}
 
 	gs_blend_state_pop();
