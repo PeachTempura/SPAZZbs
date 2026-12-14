@@ -16,7 +16,14 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 
-/* The flakes are drawn entirely in the shader. The pile is a row of
+/* Snow also piles up on the things in the scene below this source: each
+ * one is drawn into a small 256x256 texture every frame, the Profile pass
+ * finds its top outline per column (so a PNGtuber gets snow on its head
+ * and shoulders, a window on its top edge), and a cap of snow grows on
+ * that outline in the item's own coordinates, so it moves, bounces and
+ * scales with it. Steep slopes shed the snow.
+ *
+ * The flakes are drawn entirely in the shader. The pile is a row of
  * PILE_N column heights that grows a little every frame: each column
  * fills at its own rate (from a smooth random "drift shape", tilted by the
  * wind) up to its own cap, and neighbouring columns settle into each other
@@ -24,8 +31,11 @@
  * texture. */
 
 #include <obs-module.h>
+#include <graphics/matrix4.h>
 #include <graphics/vec2.h>
 #include <graphics/vec3.h>
+#include <graphics/vec4.h>
+#include <util/dstr.h>
 #include <util/bmem.h>
 #include <util/platform.h>
 #include <util/threading.h>
@@ -41,6 +51,27 @@ OBS_MODULE_USE_DEFAULT_LOCALE("spazz-snow", "en-US")
 
 #define PILE_N 512
 #define SHAPE_WAVES 5
+#define LEDGE_MAX 16
+#define LEDGE_N 256
+#define LEDGE_RES 256
+#define ITEMS_MAX 64
+
+/* snow on one thing in the scene */
+struct ledge {
+	int64_t id;
+	bool active;
+	obs_source_t *src;
+	struct matrix4 uv2px, px2uv;
+	struct obs_sceneitem_crop crop;
+	uint32_t cx, cy;
+	float x0, y0, x1, y1; /* its box in output pixels */
+	gs_texrender_t *tr, *prof;
+	gs_texture_t *pile;
+	float h[LEDGE_N];
+	float shape[LEDGE_N];
+	uint16_t up[LEDGE_N];
+	bool dirty;
+};
 
 struct spazz_snow {
 	obs_source_t *source;
@@ -48,6 +79,7 @@ struct spazz_snow {
 	gs_effect_t *effect;
 	gs_eparam_t *p_pile, *p_size, *p_t, *p_amount, *p_flake, *p_fall, *p_wind, *p_sway, *p_soft, *p_sparkle,
 		*p_opacity, *p_pile_max, *p_pile_on, *p_snow_col, *p_shade_col;
+	gs_eparam_t *p_item, *p_prof, *p_lpile, *p_uv2px, *p_px2uv, *p_rect, *p_ledge_px, *p_stick;
 	gs_texture_t *pile_tex;
 
 	/* settings */
@@ -55,6 +87,8 @@ struct spazz_snow {
 	float pile_height, pile_speed, pile_bumpy;
 	bool pile_on, keep_pile;
 	struct vec3 snow_col, shade_col;
+	bool ledges_on;
+	float ledge_height, ledge_speed, ledge_stick;
 
 	/* state */
 	double t;
@@ -65,6 +99,12 @@ struct spazz_snow {
 	bool dirty;
 	volatile long clear_req;
 	uint32_t seed;
+
+	/* the scene this snow is in (found every half second) */
+	pthread_mutex_t scene_mutex;
+	obs_weak_source_t *scene_weak;
+	float scan_timer;
+	struct ledge ledges[LEDGE_MAX];
 };
 
 static float clampf(float v, float lo, float hi)
@@ -158,6 +198,323 @@ static void grow_pile(struct spazz_snow *s, float dt)
 	s->dirty = true;
 }
 
+static void ledge_reset(struct spazz_snow *s, struct ledge *l)
+{
+	const float f1 = 1.5f + 2.5f * rand01(&s->seed), f2 = 5.0f + 5.0f * rand01(&s->seed);
+	const float p1 = 6.2831853f * rand01(&s->seed), p2 = 6.2831853f * rand01(&s->seed);
+	for (int i = 0; i < LEDGE_N; i++) {
+		const float x = (float)i / (float)(LEDGE_N - 1);
+		l->shape[i] = clampf(0.5f + 0.3f * sinf(6.2831853f * f1 * x + p1) + 0.2f * sinf(6.2831853f * f2 * x + p2),
+				     0.0f, 1.0f);
+		l->h[i] = 0.0f;
+	}
+	l->dirty = true;
+}
+
+static void grow_ledges(struct spazz_snow *s, float dt)
+{
+	if (!s->ledges_on || s->amount <= 0.0f) {
+		return;
+	}
+	/* a minute and a half to a full cap at 1x */
+	const float fill = dt * s->amount * s->ledge_speed / 90.0f;
+	const float k = clampf(0.12f * dt * 60.0f, 0.0f, 0.4f);
+	for (int n = 0; n < LEDGE_MAX; n++) {
+		struct ledge *l = &s->ledges[n];
+		if (!l->active) {
+			continue;
+		}
+		for (int i = 0; i < LEDGE_N; i++) {
+			const float cap = 0.65f + 0.35f * l->shape[i];
+			float v = l->h[i];
+			if (v < cap) {
+				const float room = 1.0f - powf(v / cap, 3.0f);
+				l->h[i] = fminf(cap, v + fill * fmaxf(room, 0.05f));
+			}
+		}
+		float prev = l->h[0];
+		for (int i = 0; i < LEDGE_N; i++) {
+			const float left = prev;
+			const float right = l->h[i < LEDGE_N - 1 ? i + 1 : i];
+			prev = l->h[i];
+			l->h[i] += k * 0.5f * (left + right - 2.0f * l->h[i]);
+		}
+		l->dirty = true;
+	}
+}
+
+/* ---- the scene this snow is in ---- */
+
+struct find_scene_ctx {
+	obs_source_t *me;
+	obs_source_t *best;
+	int rank;
+};
+
+static bool has_me_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	UNUSED_PARAMETER(scene);
+	struct find_scene_ctx *ctx = param;
+	if (obs_sceneitem_get_source(item) == ctx->me) {
+		ctx->rank = 1;
+		return false;
+	}
+	return true;
+}
+
+static bool find_scene_cb(void *param, obs_source_t *scene_src)
+{
+	struct find_scene_ctx *ctx = param;
+	obs_scene_t *scene = obs_scene_from_source(scene_src);
+	if (!scene) {
+		return true;
+	}
+	struct find_scene_ctx probe = {ctx->me, NULL, 0};
+	obs_scene_enum_items(scene, has_me_cb, &probe);
+	if (!probe.rank) {
+		return true;
+	}
+	/* prefer the scene that's live, then one that's showing */
+	const int rank = obs_source_active(scene_src) ? 3 : (obs_source_showing(scene_src) ? 2 : 1);
+	if (rank > ctx->rank) {
+		ctx->rank = rank;
+		ctx->best = scene_src;
+	}
+	return true;
+}
+
+static void find_scene(struct spazz_snow *s)
+{
+	struct find_scene_ctx ctx = {s->source, NULL, 0};
+	obs_enum_scenes(find_scene_cb, &ctx);
+	obs_weak_source_t *w = ctx.best ? obs_source_get_weak_source(ctx.best) : NULL;
+	pthread_mutex_lock(&s->scene_mutex);
+	obs_weak_source_release(s->scene_weak);
+	s->scene_weak = w;
+	pthread_mutex_unlock(&s->scene_mutex);
+}
+
+static obs_source_t *get_scene(struct spazz_snow *s)
+{
+	pthread_mutex_lock(&s->scene_mutex);
+	obs_source_t *src = s->scene_weak ? obs_weak_source_get_source(s->scene_weak) : NULL;
+	pthread_mutex_unlock(&s->scene_mutex);
+	return src;
+}
+
+struct items_ctx {
+	obs_sceneitem_t *items[ITEMS_MAX];
+	size_t count;
+};
+
+static bool collect_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	UNUSED_PARAMETER(scene);
+	struct items_ctx *ctx = param;
+	if (ctx->count < ITEMS_MAX) {
+		obs_sceneitem_addref(item);
+		ctx->items[ctx->count++] = item;
+	}
+	return true;
+}
+
+/* the items under this snow, bottom first; returns this snow's own item
+ * (or NULL). Release with release_items. */
+static obs_sceneitem_t *items_below(struct spazz_snow *s, obs_scene_t *scene, struct items_ctx *ctx)
+{
+	ctx->count = 0;
+	obs_scene_enum_items(scene, collect_cb, ctx);
+	for (size_t i = 0; i < ctx->count; i++) {
+		if (obs_sceneitem_get_source(ctx->items[i]) == s->source) {
+			/* drop this item and everything above it */
+			obs_sceneitem_t *me = ctx->items[i];
+			for (size_t j = i + 1; j < ctx->count; j++) {
+				obs_sceneitem_release(ctx->items[j]);
+			}
+			ctx->count = i;
+			return me;
+		}
+	}
+	for (size_t j = 0; j < ctx->count; j++) {
+		obs_sceneitem_release(ctx->items[j]);
+	}
+	ctx->count = 0;
+	return NULL;
+}
+
+static void release_items(struct items_ctx *ctx, obs_sceneitem_t *me)
+{
+	for (size_t j = 0; j < ctx->count; j++) {
+		obs_sceneitem_release(ctx->items[j]);
+	}
+	ctx->count = 0;
+	obs_sceneitem_release(me);
+}
+
+static bool item_can_hold_snow(struct spazz_snow *s, obs_sceneitem_t *item)
+{
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	if (!src || src == s->source) {
+		return false;
+	}
+	if (!(obs_source_get_output_flags(src) & OBS_SOURCE_VIDEO)) {
+		return false;
+	}
+	if (strcmp(obs_source_get_unversioned_id(src), "spazz_snow") == 0) {
+		return false;
+	}
+	/* a nested scene or group that holds this snow would draw itself */
+	obs_scene_t *sub = obs_group_or_scene_from_source(src);
+	if (sub && obs_scene_find_source_recursive(sub, obs_source_get_name(s->source))) {
+		return false;
+	}
+	return obs_source_get_width(src) > 0 && obs_source_get_height(src) > 0;
+}
+
+/* on unless it covers most of the canvas (a background would otherwise
+ * collect snow along the top of the screen) */
+static bool item_default_on(obs_sceneitem_t *item)
+{
+	struct obs_video_info ovi;
+	if (!obs_get_video_info(&ovi) || !ovi.base_width || !ovi.base_height) {
+		return true;
+	}
+	struct matrix4 box;
+	obs_sceneitem_get_box_transform(item, &box);
+	float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+	for (int c = 0; c < 4; c++) {
+		struct vec3 p, o;
+		vec3_set(&p, (float)(c & 1), (float)(c >> 1), 0.0f);
+		vec3_transform(&o, &p, &box);
+		x0 = fminf(x0, o.x);
+		y0 = fminf(y0, o.y);
+		x1 = fmaxf(x1, o.x);
+		y1 = fmaxf(y1, o.y);
+	}
+	const float cw = (float)ovi.base_width, ch = (float)ovi.base_height;
+	const float w = fmaxf(0.0f, fminf(x1, cw) - fmaxf(x0, 0.0f));
+	const float h = fmaxf(0.0f, fminf(y1, ch) - fmaxf(y0, 0.0f));
+	return w * h < 0.8f * cw * ch;
+}
+
+static void ledge_key(struct dstr *key, obs_source_t *src)
+{
+	dstr_printf(key, "ledge.%s", obs_source_get_name(src));
+}
+
+static bool item_wanted(obs_data_t *settings, obs_sceneitem_t *item)
+{
+	struct dstr key = {0};
+	ledge_key(&key, obs_sceneitem_get_source(item));
+	const bool on = obs_data_has_user_value(settings, key.array) ? obs_data_get_bool(settings, key.array)
+								      : item_default_on(item);
+	dstr_free(&key);
+	return on;
+}
+
+static struct ledge *ledge_for(struct spazz_snow *s, int64_t id)
+{
+	for (int n = 0; n < LEDGE_MAX; n++) {
+		if (s->ledges[n].active && s->ledges[n].id == id) {
+			return &s->ledges[n];
+		}
+	}
+	for (int n = 0; n < LEDGE_MAX; n++) {
+		struct ledge *l = &s->ledges[n];
+		if (!l->active && !l->src) {
+			l->id = id;
+			l->active = true;
+			ledge_reset(s, l);
+			return l;
+		}
+	}
+	return NULL;
+}
+
+/* match the ledges to the items under this snow, and where they are */
+static void scan_items(struct spazz_snow *s)
+{
+	bool seen[LEDGE_MAX] = {0};
+	obs_source_t *scene_src = s->ledges_on ? get_scene(s) : NULL;
+	obs_scene_t *scene = scene_src ? obs_scene_from_source(scene_src) : NULL;
+	struct items_ctx ctx;
+	obs_sceneitem_t *me = scene ? items_below(s, scene, &ctx) : NULL;
+
+	if (me && ctx.count) {
+		struct matrix4 mine, mine_inv;
+		obs_sceneitem_get_draw_transform(me, &mine);
+		if (matrix4_inv(&mine_inv, &mine)) {
+			obs_data_t *settings = obs_source_get_settings(s->source);
+			for (size_t i = 0; i < ctx.count; i++) {
+				obs_sceneitem_t *item = ctx.items[i];
+				if (!obs_sceneitem_visible(item) || !item_can_hold_snow(s, item) ||
+				    !item_wanted(settings, item)) {
+					continue;
+				}
+				obs_source_t *src = obs_sceneitem_get_source(item);
+				struct obs_sceneitem_crop crop;
+				obs_sceneitem_get_crop(item, &crop);
+				const uint32_t cx = obs_source_get_width(src), cy = obs_source_get_height(src);
+				const int cw = (int)cx - crop.left - crop.right, ch = (int)cy - crop.top - crop.bottom;
+				if (cw <= 0 || ch <= 0) {
+					continue;
+				}
+				struct ledge *l = ledge_for(s, obs_sceneitem_get_id(item));
+				if (!l) {
+					continue;
+				}
+				seen[l - s->ledges] = true;
+				if (l->src != src) {
+					obs_source_release(l->src);
+					l->src = obs_source_get_ref(src);
+				}
+				l->crop = crop;
+				l->cx = cx;
+				l->cy = cy;
+
+				/* item uv -> its pixels -> the scene -> this snow's pixels */
+				struct matrix4 scale, draw, uv2scene;
+				matrix4_identity(&scale);
+				scale.x.x = (float)cw;
+				scale.y.y = (float)ch;
+				obs_sceneitem_get_draw_transform(item, &draw);
+				matrix4_mul(&uv2scene, &scale, &draw);
+				matrix4_mul(&l->uv2px, &uv2scene, &mine_inv);
+				if (!matrix4_inv(&l->px2uv, &l->uv2px)) {
+					seen[l - s->ledges] = false;
+					continue;
+				}
+				l->x0 = l->y0 = 1e9f;
+				l->x1 = l->y1 = -1e9f;
+				for (int c = 0; c < 4; c++) {
+					struct vec3 p, o;
+					vec3_set(&p, (float)(c & 1), (float)(c >> 1), 0.0f);
+					vec3_transform(&o, &p, &l->uv2px);
+					l->x0 = fminf(l->x0, o.x);
+					l->y0 = fminf(l->y0, o.y);
+					l->x1 = fmaxf(l->x1, o.x);
+					l->y1 = fmaxf(l->y1, o.y);
+				}
+			}
+			obs_data_release(settings);
+		}
+	}
+	if (me) {
+		release_items(&ctx, me);
+	}
+	obs_source_release(scene_src);
+
+	/* things that are gone, hidden or switched off lose their snow */
+	for (int n = 0; n < LEDGE_MAX; n++) {
+		struct ledge *l = &s->ledges[n];
+		if (!seen[n]) {
+			l->active = false;
+			obs_source_release(l->src);
+			l->src = NULL;
+		}
+	}
+}
+
 static const char *snow_get_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
@@ -191,6 +548,10 @@ static void snow_update(void *data, obs_data_t *settings)
 	const float bumpy = (float)obs_data_get_double(settings, "pile_bumpy");
 	s->keep_pile = obs_data_get_bool(settings, "keep_pile");
 	s->pile_bumpy = bumpy;
+	s->ledges_on = obs_data_get_bool(settings, "ledges_on");
+	s->ledge_height = (float)obs_data_get_double(settings, "ledge_height") / 100.0f;
+	s->ledge_speed = (float)obs_data_get_double(settings, "ledge_speed");
+	s->ledge_stick = (float)obs_data_get_double(settings, "ledge_stick");
 }
 
 static void snow_defaults(obs_data_t *settings)
@@ -211,6 +572,10 @@ static void snow_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "pile_speed", 1.0);
 	obs_data_set_default_double(settings, "pile_bumpy", 0.5);
 	obs_data_set_default_bool(settings, "keep_pile", false);
+	obs_data_set_default_bool(settings, "ledges_on", true);
+	obs_data_set_default_double(settings, "ledge_height", 2.5);
+	obs_data_set_default_double(settings, "ledge_speed", 1.0);
+	obs_data_set_default_double(settings, "ledge_stick", 0.5);
 }
 
 static bool clear_clicked(obs_properties_t *props, obs_property_t *p, void *data)
@@ -218,13 +583,14 @@ static bool clear_clicked(obs_properties_t *props, obs_property_t *p, void *data
 	UNUSED_PARAMETER(props);
 	UNUSED_PARAMETER(p);
 	struct spazz_snow *s = data;
-	os_atomic_set_long(&s->clear_req, 1);
+	if (s) {
+		os_atomic_set_long(&s->clear_req, 1);
+	}
 	return false;
 }
 
 static obs_properties_t *snow_properties(void *data)
 {
-	UNUSED_PARAMETER(data);
 	obs_properties_t *props = obs_properties_create();
 	obs_property_t *p;
 
@@ -258,8 +624,51 @@ static obs_properties_t *snow_properties(void *data)
 	obs_property_set_long_description(p, T_("ShadeColor.Tip"));
 	p = obs_properties_add_bool(pile, "keep_pile", T_("KeepPile"));
 	obs_property_set_long_description(p, T_("KeepPile.Tip"));
-	obs_properties_add_button(pile, "clear_pile", T_("ClearPile"), clear_clicked);
+	obs_properties_add_button2(pile, "clear_pile", T_("ClearPile"), clear_clicked, data);
 	obs_properties_add_group(props, "pile_on", T_("PileGroup"), OBS_GROUP_CHECKABLE, pile);
+
+	obs_properties_t *led = obs_properties_create();
+	p = obs_properties_add_float_slider(led, "ledge_height", T_("LedgeHeight"), 0.5, 8.0, 0.1);
+	obs_property_float_set_suffix(p, "%");
+	obs_property_set_long_description(p, T_("LedgeHeight.Tip"));
+	p = obs_properties_add_float_slider(led, "ledge_speed", T_("LedgeSpeed"), 0.1, 10.0, 0.1);
+	obs_property_float_set_suffix(p, "x");
+	p = obs_properties_add_float_slider(led, "ledge_stick", T_("LedgeStick"), 0.0, 1.0, 0.05);
+	obs_property_set_long_description(p, T_("LedgeStick.Tip"));
+	obs_properties_add_text(led, "ledge_which", T_("LedgeWhich"), OBS_TEXT_INFO);
+
+	/* a checkbox for each thing under the snow in its scene */
+	struct spazz_snow *s = data;
+	size_t added = 0;
+	obs_source_t *scene_src = s ? get_scene(s) : NULL;
+	obs_scene_t *scene = scene_src ? obs_scene_from_source(scene_src) : NULL;
+	if (scene) {
+		struct items_ctx ctx;
+		obs_sceneitem_t *me = items_below(s, scene, &ctx);
+		if (me) {
+			obs_data_t *settings = obs_source_get_settings(s->source);
+			struct dstr key = {0};
+			for (size_t i = ctx.count; i-- > 0;) {
+				obs_sceneitem_t *item = ctx.items[i];
+				if (!item_can_hold_snow(s, item)) {
+					continue;
+				}
+				obs_source_t *src = obs_sceneitem_get_source(item);
+				ledge_key(&key, src);
+				obs_data_set_default_bool(settings, key.array, item_default_on(item));
+				obs_properties_add_bool(led, key.array, obs_source_get_name(src));
+				added++;
+			}
+			dstr_free(&key);
+			obs_data_release(settings);
+			release_items(&ctx, me);
+		}
+	}
+	obs_source_release(scene_src);
+	if (!added) {
+		obs_properties_add_text(led, "ledge_none", T_("LedgeNone"), OBS_TEXT_INFO);
+	}
+	obs_properties_add_group(props, "ledges_on", T_("LedgeGroup"), OBS_GROUP_CHECKABLE, led);
 
 	return props;
 }
@@ -300,7 +709,16 @@ static void *snow_create(obs_data_t *settings, obs_source_t *source)
 		s->p_pile_on = gs_effect_get_param_by_name(s->effect, "pile_on");
 		s->p_snow_col = gs_effect_get_param_by_name(s->effect, "snow_col");
 		s->p_shade_col = gs_effect_get_param_by_name(s->effect, "shade_col");
+		s->p_item = gs_effect_get_param_by_name(s->effect, "item_tex");
+		s->p_prof = gs_effect_get_param_by_name(s->effect, "prof_tex");
+		s->p_lpile = gs_effect_get_param_by_name(s->effect, "lpile_tex");
+		s->p_uv2px = gs_effect_get_param_by_name(s->effect, "uv2px");
+		s->p_px2uv = gs_effect_get_param_by_name(s->effect, "px2uv");
+		s->p_rect = gs_effect_get_param_by_name(s->effect, "rect");
+		s->p_ledge_px = gs_effect_get_param_by_name(s->effect, "ledge_px");
+		s->p_stick = gs_effect_get_param_by_name(s->effect, "stick");
 	}
+	pthread_mutex_init(&s->scene_mutex, NULL);
 
 	snow_update(s, settings);
 	new_pile(s);
@@ -313,7 +731,17 @@ static void snow_destroy(void *data)
 	obs_enter_graphics();
 	gs_effect_destroy(s->effect);
 	gs_texture_destroy(s->pile_tex);
+	for (int n = 0; n < LEDGE_MAX; n++) {
+		gs_texrender_destroy(s->ledges[n].tr);
+		gs_texrender_destroy(s->ledges[n].prof);
+		gs_texture_destroy(s->ledges[n].pile);
+	}
 	obs_leave_graphics();
+	for (int n = 0; n < LEDGE_MAX; n++) {
+		obs_source_release(s->ledges[n].src);
+	}
+	obs_weak_source_release(s->scene_weak);
+	pthread_mutex_destroy(&s->scene_mutex);
 	bfree(s);
 }
 
@@ -339,6 +767,9 @@ static void snow_tick(void *data, float seconds)
 
 	if (os_atomic_set_long(&s->clear_req, 0)) {
 		new_pile(s);
+		for (int n = 0; n < LEDGE_MAX; n++) {
+			ledge_reset(s, &s->ledges[n]);
+		}
 	}
 
 	/* nothing to do while it isn't being shown anywhere */
@@ -352,6 +783,101 @@ static void snow_tick(void *data, float seconds)
 		s->t -= 3600.0 * 6.0;
 	}
 	grow_pile(s, dt);
+
+	s->scan_timer -= dt;
+	if (s->scan_timer <= 0.0f) {
+		s->scan_timer = 0.5f;
+		find_scene(s);
+	}
+	scan_items(s);
+	grow_ledges(s, dt);
+}
+
+/* draws an item into its 256x256 texture and finds its top outline */
+static void ledge_capture(struct spazz_snow *s, struct ledge *l)
+{
+	if (!l->tr) {
+		l->tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	}
+	if (!l->prof) {
+		l->prof = gs_texrender_create(GS_R16F, GS_ZS_NONE);
+	}
+	if (!l->pile) {
+		l->pile = gs_texture_create(LEDGE_N, 1, GS_R16, 1, NULL, GS_DYNAMIC);
+	}
+	if (!l->tr || !l->prof || !l->pile) {
+		return;
+	}
+
+	struct vec4 clear;
+	vec4_zero(&clear);
+	gs_texrender_reset(l->tr);
+	if (gs_texrender_begin(l->tr, LEDGE_RES, LEDGE_RES)) {
+		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+		gs_ortho((float)l->crop.left, (float)((int)l->cx - l->crop.right), (float)l->crop.top,
+			 (float)((int)l->cy - l->crop.bottom), -100.0f, 100.0f);
+		gs_blend_state_push();
+		gs_reset_blend_state();
+		obs_source_video_render(l->src);
+		gs_blend_state_pop();
+		gs_texrender_end(l->tr);
+	}
+
+	gs_texrender_reset(l->prof);
+	if (gs_texrender_begin(l->prof, LEDGE_N, 1)) {
+		gs_ortho(0.0f, (float)LEDGE_N, 0.0f, 1.0f, -100.0f, 100.0f);
+		gs_blend_state_push();
+		gs_enable_blending(false);
+		gs_effect_set_texture(s->p_item, gs_texrender_get_texture(l->tr));
+		while (gs_effect_loop(s->effect, "Profile")) {
+			gs_draw_sprite(NULL, 0, LEDGE_N, 1);
+		}
+		gs_blend_state_pop();
+		gs_texrender_end(l->prof);
+	}
+
+	if (l->dirty) {
+		for (int i = 0; i < LEDGE_N; i++) {
+			l->up[i] = (uint16_t)lrintf(clampf(l->h[i], 0.0f, 1.0f) * 65535.0f);
+		}
+		gs_texture_set_image(l->pile, (const uint8_t *)l->up, LEDGE_N * sizeof(uint16_t), false);
+		l->dirty = false;
+	}
+}
+
+static void ledge_draw(struct spazz_snow *s, struct ledge *l)
+{
+	const float cap_px = s->ledge_height * (float)s->height;
+	const float x0 = floorf(fmaxf(l->x0 - 6.0f, 0.0f));
+	const float x1 = ceilf(fminf(l->x1 + 6.0f, (float)s->width));
+	const float y0 = floorf(fmaxf(l->y0 - cap_px * 1.3f - 6.0f, 0.0f));
+	const float y1 = ceilf(fminf(l->y1, (float)s->height));
+	if (x1 - x0 < 1.0f || y1 - y0 < 1.0f) {
+		return;
+	}
+	const uint32_t w = (uint32_t)(x1 - x0), h = (uint32_t)(y1 - y0);
+
+	struct vec4 rect;
+	vec4_set(&rect, x0, y0, (float)w, (float)h);
+	gs_effect_set_texture(s->p_prof, gs_texrender_get_texture(l->prof));
+	gs_effect_set_texture(s->p_lpile, l->pile);
+	gs_effect_set_matrix4(s->p_uv2px, &l->uv2px);
+	gs_effect_set_matrix4(s->p_px2uv, &l->px2uv);
+	gs_effect_set_vec4(s->p_rect, &rect);
+	gs_effect_set_float(s->p_ledge_px, cap_px);
+	gs_effect_set_float(s->p_stick, s->ledge_stick);
+	gs_effect_set_float(s->p_t, (float)s->t);
+	gs_effect_set_float(s->p_sparkle, s->sparkle);
+	gs_effect_set_float(s->p_opacity, s->opacity);
+	gs_effect_set_vec3(s->p_snow_col, &s->snow_col);
+	gs_effect_set_vec3(s->p_shade_col, &s->shade_col);
+
+	gs_matrix_push();
+	gs_matrix_translate3f(x0, y0, 0.0f);
+	while (gs_effect_loop(s->effect, "Ledge")) {
+		gs_draw_sprite(NULL, 0, w, h);
+	}
+	gs_matrix_pop();
 }
 
 static void snow_render(void *data, gs_effect_t *unused)
@@ -370,13 +896,23 @@ static void snow_render(void *data, gs_effect_t *unused)
 		s->dirty = false;
 	}
 
+	/* each thing that collects snow: its current outline */
+	if (s->ledges_on) {
+		for (int n = 0; n < LEDGE_MAX; n++) {
+			if (s->ledges[n].active && s->ledges[n].src) {
+				ledge_capture(s, &s->ledges[n]);
+			}
+		}
+	}
+
 	struct vec2 size;
 	vec2_set(&size, (float)s->width, (float)s->height);
 
 	const bool prev_srgb = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(false);
 	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+	/* normal blending that keeps the scene's own alpha intact */
+	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
 	/* every value is set right before the draw: libobs clears them when a
 	 * technique ends */
@@ -398,6 +934,16 @@ static void snow_render(void *data, gs_effect_t *unused)
 
 	while (gs_effect_loop(s->effect, "Draw")) {
 		gs_draw_sprite(NULL, 0, s->width, s->height);
+	}
+
+	/* snow sitting on things */
+	if (s->ledges_on) {
+		for (int n = 0; n < LEDGE_MAX; n++) {
+			struct ledge *l = &s->ledges[n];
+			if (l->active && l->src && l->tr && l->prof && l->pile) {
+				ledge_draw(s, l);
+			}
+		}
 	}
 
 	gs_blend_state_pop();

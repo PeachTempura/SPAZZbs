@@ -22,6 +22,22 @@ uniform float pile_on;
 uniform float3 snow_col;
 uniform float3 shade_col;
 
+// snow on things in the scene
+uniform texture2d item_tex;  // the item, drawn into 256x256
+uniform texture2d prof_tex;  // its top outline per column (0..1), 2 = nothing there
+uniform texture2d lpile_tex; // how much snow sits on each column, 0..1
+uniform float4x4 uv2px;      // item uv -> output pixels
+uniform float4x4 px2uv;      // output pixels -> item uv
+uniform float4 rect;         // the area this pass covers: x, y, w, h in pixels
+uniform float ledge_px;      // tallest a cap can get, in pixels
+uniform float stick;         // 0 = slides off slopes easily, 1 = sticks to steep ones
+
+#ifdef _D3D11
+#define LOOP [loop]
+#else
+#define LOOP
+#endif
+
 sampler_state lin_clamp {
 	Filter   = Linear;
 	AddressU = Clamp;
@@ -145,6 +161,116 @@ float4 PSSnow(VertData v_in) : TARGET
 	}
 	float3 col = pc / max(a, 0.0001);
 	return float4(saturate(col), saturate(a * opacity));
+}
+
+/* one pixel per column: how far down the first solid pixel is */
+float4 PSProfile(VertData v_in) : TARGET
+{
+	int x = int(v_in.uv.x * 256.0);
+	float top = 2.0;
+	LOOP for (int j = 0; j < 256; j++) {
+		float a = item_tex.Load(int3(x, j, 0)).a;
+		if (top > 1.5 && a > 0.5)
+			top = (float(j) + 0.5) / 256.0;
+	}
+	return float4(top, top, top, 1.0);
+}
+
+float prof_at(float u)
+{
+	/* nothing outside the item */
+	if (u < 0.0 || u > 1.0)
+		return 2.0;
+	return prof_tex.Sample(lin_clamp, float2(u, 0.5)).r;
+}
+
+/* the snow cap sitting on an item's outline */
+float4 PSLedge(VertData v_in) : TARGET
+{
+	float2 P = rect.xy + v_in.uv * rect.zw;
+	float u = mul(float4(P, 0.0, 1.0), px2uv).x;
+	if (u < 0.0 || u > 1.0)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	float vt = prof_at(u);
+	if (vt > 1.01)
+		return float4(0.0, 0.0, 0.0, 0.0);
+
+	/* the surface under this pixel, and its neighbours for the slope */
+	float du = 1.5 / 256.0;
+	float vl = prof_at(u - du);
+	float vr = prof_at(u + du);
+	vl = vl > 1.01 ? vt : vl;
+	vr = vr > 1.01 ? vt : vr;
+	float2 S = mul(float4(u, vt, 0.0, 1.0), uv2px).xy;
+	float2 SL = mul(float4(u - du, vl, 0.0, 1.0), uv2px).xy;
+	float2 SR = mul(float4(u + du, vr, 0.0, 1.0), uv2px).xy;
+	float slope = (SR.y - SL.y) / max(abs(SR.x - SL.x), 0.001);
+	/* and over a wider span, so tips and near-vertical edges don't keep
+	 * thin slivers of snow */
+	float dw = 5.0 / 256.0;
+	float wl = prof_at(u - dw);
+	float wr = prof_at(u + dw);
+	wl = wl > 1.01 ? vt + 0.5 : wl;
+	wr = wr > 1.01 ? vt + 0.5 : wr;
+	float2 WL = mul(float4(u - dw, wl, 0.0, 1.0), uv2px).xy;
+	float2 WR = mul(float4(u + dw, wr, 0.0, 1.0), uv2px).xy;
+	float wide = max(abs(S.y - WL.y) / max(abs(S.x - WL.x), 0.001), abs(WR.y - S.y) / max(abs(WR.x - S.x), 0.001));
+	slope = max(abs(slope), wide * 0.75);
+	/* snow slides off steep slopes */
+	float steep = lerp(0.35, 2.6, stick);
+	float hold = 1.0 - smoothstep(steep * 0.55, steep, abs(slope));
+
+	/* rounded ends where the surface stops */
+	float edge = 0.0;
+	for (int k = 1; k <= 6; k++) {
+		float o = float(k) * 0.012;
+		edge += (prof_at(u - o) < 1.01 ? 1.0 : 0.0) + (prof_at(u + o) < 1.01 ? 1.0 : 0.0);
+	}
+	edge = edge / 12.0;
+	float round_end = sqrt(saturate(edge * 1.15));
+
+	float H = lpile_tex.Sample(lin_clamp, float2(u, 0.5)).r * ledge_px * hold * round_end;
+	if (H < 0.5)
+		return float4(0.0, 0.0, 0.0, 0.0);
+
+	/* pixels above the surface (output y grows downward) */
+	float d = S.y - P.y;
+	float a = (1.0 - smoothstep(H - 1.0, H + 0.5, d)) * smoothstep(-2.5, -0.5, d);
+	if (a <= 0.0)
+		return float4(0.0, 0.0, 0.0, 0.0);
+
+	float2 gp = P / 4.0;
+	float2 gi = floor(gp);
+	float2 gf = gp - gi;
+	gf = gf * gf * (3.0 - 2.0 * gf);
+	float lump = lerp(lerp(hash12(gi), hash12(gi + float2(1.0, 0.0)), gf.x),
+			  lerp(hash12(gi + float2(0.0, 1.0)), hash12(gi + float2(1.0, 1.0)), gf.x), gf.y);
+	float low = 1.0 - saturate(d / max(H, 1.0));
+	float3 col = lerp(snow_col, shade_col, saturate(low * 0.45 + (lump - 0.5) * 0.12));
+	/* bright crust on top */
+	col = lerp(col, snow_col * 1.06, (1.0 - smoothstep(0.0, 3.0, H - d)) * 0.5);
+	float2 gc = floor(P / 3.0);
+	float g = step(0.985, hash12(gc + 17.0)) * (0.5 + 0.5 * sin(t * 2.3 + hash12(gc) * 30.0));
+	col += g * sparkle * 0.6;
+	return float4(saturate(col), a * opacity);
+}
+
+technique Profile
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSProfile(v_in);
+	}
+}
+
+technique Ledge
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLedge(v_in);
+	}
 }
 
 technique Draw
