@@ -58,6 +58,25 @@ OBS_MODULE_USE_DEFAULT_LOCALE("spazz-snow", "en-US")
 #define LCOLS 480
 #define LROWS 270
 #define ITEMS_MAX 64
+#define TRIG_MAX 4
+
+/* what a chat phrase does */
+enum chat_effect {
+	FX_NONE,
+	FX_BLIZZARD,
+	FX_FLUFFY,
+	FX_GUST,
+	FX_SPARKLE,
+	FX_MELT,
+	FX_STOP,
+	FX_COUNT,
+};
+
+struct chat_trigger {
+	char phrase[96]; /* already simplified (lower case, letters and digits) */
+	int effect;
+	uint64_t last_ns;
+};
 
 /* snow on one thing in the scene */
 struct ledge {
@@ -78,7 +97,7 @@ struct spazz_snow {
 	gs_eparam_t *p_pile, *p_size, *p_t, *p_amount, *p_flake, *p_fall, *p_wind, *p_sway, *p_soft, *p_sparkle,
 		*p_opacity, *p_pile_max, *p_pile_on, *p_snow_col, *p_shade_col;
 	gs_eparam_t *p_cmap, *p_surf, *p_state, *p_ledges_on, *p_ledge_px, *p_stick, *p_dt, *p_gravity, *p_fill,
-		*p_reset, *p_lseed;
+		*p_reset, *p_lseed, *p_fallpos, *p_windpos, *p_melt;
 	gs_texture_t *pile_tex;
 
 	/* settings */
@@ -109,6 +128,18 @@ struct spazz_snow {
 	bool state_reset;
 	float frame_dt;
 	float lseed;
+
+	/* chat: phrases and what they set off */
+	pthread_mutex_t chat_mutex;
+	bool chat_on;
+	struct chat_trigger trig[TRIG_MAX];
+	float chat_secs, chat_cooldown;
+	uint64_t fx_until[FX_COUNT]; /* when each effect wears off (ns) */
+	float fx[FX_COUNT];          /* how strong each is right now, 0..1 */
+	float gust_dir;
+	/* what's actually drawn, with chat effects mixed in */
+	float e_amount, e_fall, e_wind, e_flake, e_sparkle;
+	double fallpos, windpos;
 };
 
 static float clampf(float v, float lo, float hi)
@@ -165,12 +196,24 @@ static void new_pile(struct spazz_snow *s)
 
 static void grow_pile(struct spazz_snow *s, float dt)
 {
-	if (!s->pile_on || s->amount <= 0.0f) {
+	if (!s->pile_on) {
+		return;
+	}
+	/* chat's "melt": the pile shrinks away */
+	const float melt = s->fx[FX_MELT];
+	if (melt > 0.0f) {
+		for (int i = 0; i < PILE_N; i++) {
+			s->h[i] = fmaxf(0.0f, s->h[i] - dt * 0.25f * melt);
+		}
+		s->dirty = true;
+		return;
+	}
+	if (s->e_amount <= 0.0f) {
 		return;
 	}
 	/* at speed 1 and amount 1 it takes about two and a half minutes to
 	 * build up fully */
-	const float fill = dt * s->amount * s->pile_speed / 150.0f;
+	const float fill = dt * s->e_amount * s->pile_speed / 150.0f;
 	const float bumpy = s->pile_bumpy;
 	const float wind = clampf(s->wind, -2.0f, 2.0f);
 
@@ -473,6 +516,96 @@ static void scan_items(struct spazz_snow *s)
 	}
 }
 
+/* lower case, letters and digits only, single spaces: "Let it SNOW!!" and
+ * "let it snow" match */
+static void simplify(const char *in, char *out, size_t size)
+{
+	size_t n = 0;
+	bool space = true;
+	for (const unsigned char *c = (const unsigned char *)in; c && *c && n + 1 < size; c++) {
+		unsigned char ch = *c;
+		if (ch >= 'A' && ch <= 'Z') {
+			ch = (unsigned char)(ch - 'A' + 'a');
+		}
+		const bool word = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80;
+		if (word) {
+			out[n++] = (char)ch;
+			space = false;
+		} else if (!space) {
+			out[n++] = ' ';
+			space = true;
+		}
+	}
+	while (n && out[n - 1] == ' ') {
+		n--;
+	}
+	out[n] = 0;
+}
+
+/* a chat message: if it has one of the phrases, set off that effect */
+static void chat_message(void *data, calldata_t *cd)
+{
+	struct spazz_snow *s = data;
+	const char *text = calldata_string(cd, "text");
+	if (!text || !*text) {
+		return;
+	}
+	char msg[1024];
+	/* pad with spaces so phrases match whole words at the ends too */
+	msg[0] = ' ';
+	simplify(text, msg + 1, sizeof(msg) - 2);
+	strcat(msg, " ");
+
+	const uint64_t now = os_gettime_ns();
+	pthread_mutex_lock(&s->chat_mutex);
+	if (s->chat_on) {
+		for (int i = 0; i < TRIG_MAX; i++) {
+			struct chat_trigger *tr = &s->trig[i];
+			if (!tr->phrase[0] || tr->effect <= FX_NONE || tr->effect >= FX_COUNT) {
+				continue;
+			}
+			char want[100];
+			snprintf(want, sizeof(want), " %s ", tr->phrase);
+			if (!strstr(msg, want)) {
+				continue;
+			}
+			const uint64_t cool = (uint64_t)(s->chat_cooldown * 1e9);
+			if (tr->last_ns && now - tr->last_ns < cool) {
+				continue;
+			}
+			tr->last_ns = now;
+			s->fx_until[tr->effect] = now + (uint64_t)(s->chat_secs * 1e9);
+			if (tr->effect == FX_GUST || tr->effect == FX_BLIZZARD) {
+				s->gust_dir = (next_rand(&s->seed) & 1) ? 1.0f : -1.0f;
+			}
+			blog(LOG_INFO, "[spazz-snow] chat set off effect %d (\"%s\")", tr->effect, tr->phrase);
+		}
+	}
+	pthread_mutex_unlock(&s->chat_mutex);
+}
+
+/* eases each chat effect in and out, and mixes them into what's drawn */
+static void mix_effects(struct spazz_snow *s, float dt)
+{
+	const uint64_t now = os_gettime_ns();
+	pthread_mutex_lock(&s->chat_mutex);
+	for (int k = 1; k < FX_COUNT; k++) {
+		const float target = (s->fx_until[k] > now) ? 1.0f : 0.0f;
+		const float step = dt / 1.5f;
+		s->fx[k] = target > s->fx[k] ? fminf(target, s->fx[k] + step) : fmaxf(target, s->fx[k] - step);
+	}
+	const float gdir = s->gust_dir ? s->gust_dir : 1.0f;
+	pthread_mutex_unlock(&s->chat_mutex);
+
+	const float *fx = s->fx;
+	const float bliz = fx[FX_BLIZZARD];
+	s->e_amount = (s->amount + (fmaxf(s->amount * 4.0f, 1.8f) - s->amount) * bliz) * (1.0f - fx[FX_STOP]);
+	s->e_fall = s->fall * (1.0f + 0.8f * bliz) * (1.0f - 0.25f * fx[FX_FLUFFY]);
+	s->e_wind = s->wind + gdir * (1.0f * bliz + 2.2f * fx[FX_GUST]);
+	s->e_flake = s->flake_size * (1.0f + 1.3f * fx[FX_FLUFFY]);
+	s->e_sparkle = fminf(1.0f, s->sparkle + fx[FX_SPARKLE]);
+}
+
 static const char *snow_get_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
@@ -510,6 +643,24 @@ static void snow_update(void *data, obs_data_t *settings)
 	s->ledge_height = (float)obs_data_get_double(settings, "ledge_height") / 100.0f;
 	s->ledge_speed = (float)obs_data_get_double(settings, "ledge_speed");
 	s->ledge_stick = (float)obs_data_get_double(settings, "ledge_stick");
+
+	pthread_mutex_lock(&s->chat_mutex);
+	s->chat_on = obs_data_get_bool(settings, "chat_on");
+	s->chat_secs = (float)obs_data_get_int(settings, "chat_secs");
+	s->chat_cooldown = (float)obs_data_get_int(settings, "chat_cooldown");
+	for (int i = 0; i < TRIG_MAX; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "trig%d_text", i + 1);
+		char phrase[96];
+		simplify(obs_data_get_string(settings, key), phrase, sizeof(phrase));
+		if (strcmp(phrase, s->trig[i].phrase) != 0) {
+			s->trig[i].last_ns = 0;
+		}
+		snprintf(s->trig[i].phrase, sizeof(s->trig[i].phrase), "%s", phrase);
+		snprintf(key, sizeof(key), "trig%d_effect", i + 1);
+		s->trig[i].effect = (int)obs_data_get_int(settings, key);
+	}
+	pthread_mutex_unlock(&s->chat_mutex);
 }
 
 static void snow_defaults(obs_data_t *settings)
@@ -534,6 +685,18 @@ static void snow_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "ledge_height", 2.5);
 	obs_data_set_default_double(settings, "ledge_speed", 1.0);
 	obs_data_set_default_double(settings, "ledge_stick", 0.5);
+
+	obs_data_set_default_bool(settings, "chat_on", true);
+	obs_data_set_default_int(settings, "chat_secs", 20);
+	obs_data_set_default_int(settings, "chat_cooldown", 30);
+	obs_data_set_default_string(settings, "trig1_text", "let it snow");
+	obs_data_set_default_int(settings, "trig1_effect", FX_BLIZZARD);
+	obs_data_set_default_string(settings, "trig2_text", "fluffy");
+	obs_data_set_default_int(settings, "trig2_effect", FX_FLUFFY);
+	obs_data_set_default_string(settings, "trig3_text", "brrr");
+	obs_data_set_default_int(settings, "trig3_effect", FX_GUST);
+	obs_data_set_default_string(settings, "trig4_text", "melt");
+	obs_data_set_default_int(settings, "trig4_effect", FX_MELT);
 }
 
 static bool clear_clicked(obs_properties_t *props, obs_property_t *p, void *data)
@@ -628,6 +791,31 @@ static obs_properties_t *snow_properties(void *data)
 	}
 	obs_properties_add_group(props, "ledges_on", T_("LedgeGroup"), OBS_GROUP_CHECKABLE, led);
 
+	obs_properties_t *chat = obs_properties_create();
+	obs_properties_add_text(chat, "chat_info", T_("ChatInfo"), OBS_TEXT_INFO);
+	for (int i = 0; i < TRIG_MAX; i++) {
+		char key[32], label[64];
+		snprintf(key, sizeof(key), "trig%d_text", i + 1);
+		snprintf(label, sizeof(label), T_("ChatPhrase"), i + 1);
+		obs_properties_add_text(chat, key, label, OBS_TEXT_DEFAULT);
+		snprintf(key, sizeof(key), "trig%d_effect", i + 1);
+		obs_property_t *list =
+			obs_properties_add_list(chat, key, T_("ChatEffect"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		obs_property_list_add_int(list, T_("Fx.None"), FX_NONE);
+		obs_property_list_add_int(list, T_("Fx.Blizzard"), FX_BLIZZARD);
+		obs_property_list_add_int(list, T_("Fx.Fluffy"), FX_FLUFFY);
+		obs_property_list_add_int(list, T_("Fx.Gust"), FX_GUST);
+		obs_property_list_add_int(list, T_("Fx.Sparkle"), FX_SPARKLE);
+		obs_property_list_add_int(list, T_("Fx.Melt"), FX_MELT);
+		obs_property_list_add_int(list, T_("Fx.Stop"), FX_STOP);
+	}
+	p = obs_properties_add_int_slider(chat, "chat_secs", T_("ChatSecs"), 3, 120, 1);
+	obs_property_int_set_suffix(p, " s");
+	p = obs_properties_add_int_slider(chat, "chat_cooldown", T_("ChatCooldown"), 0, 300, 1);
+	obs_property_int_set_suffix(p, " s");
+	obs_property_set_long_description(p, T_("ChatCooldown.Tip"));
+	obs_properties_add_group(props, "chat_on", T_("ChatGroup"), OBS_GROUP_CHECKABLE, chat);
+
 	return props;
 }
 
@@ -678,19 +866,26 @@ static void *snow_create(obs_data_t *settings, obs_source_t *source)
 		s->p_fill = gs_effect_get_param_by_name(s->effect, "fill");
 		s->p_reset = gs_effect_get_param_by_name(s->effect, "reset");
 		s->p_lseed = gs_effect_get_param_by_name(s->effect, "lseed");
+		s->p_fallpos = gs_effect_get_param_by_name(s->effect, "fallpos");
+		s->p_windpos = gs_effect_get_param_by_name(s->effect, "windpos");
+		s->p_melt = gs_effect_get_param_by_name(s->effect, "melt");
 	}
 	pthread_mutex_init(&s->scene_mutex, NULL);
+	pthread_mutex_init(&s->chat_mutex, NULL);
 	s->state_reset = true;
 	s->lseed = (float)(next_rand(&s->seed) % 997);
 
 	snow_update(s, settings);
+	mix_effects(s, 0.0f);
 	new_pile(s);
+	signal_handler_connect(obs_get_signal_handler(), "spazz_chat_message", chat_message, s);
 	return s;
 }
 
 static void snow_destroy(void *data)
 {
 	struct spazz_snow *s = data;
+	signal_handler_disconnect(obs_get_signal_handler(), "spazz_chat_message", chat_message, s);
 	obs_enter_graphics();
 	gs_effect_destroy(s->effect);
 	gs_texture_destroy(s->pile_tex);
@@ -707,6 +902,7 @@ static void snow_destroy(void *data)
 	}
 	obs_weak_source_release(s->scene_weak);
 	pthread_mutex_destroy(&s->scene_mutex);
+	pthread_mutex_destroy(&s->chat_mutex);
 	bfree(s);
 }
 
@@ -741,9 +937,14 @@ static void snow_tick(void *data, float seconds)
 	}
 	const float dt = clampf(seconds, 0.0f, 0.1f);
 	s->t += dt;
+	mix_effects(s, dt);
+	s->fallpos += dt * s->e_fall;
+	s->windpos += dt * s->e_fall * s->e_wind;
 	/* keep the float precision healthy on very long streams */
 	if (s->t > 3600.0 * 6.0) {
 		s->t -= 3600.0 * 6.0;
+		s->fallpos = fmod(s->fallpos, 1000.0);
+		s->windpos = fmod(s->windpos, 1000.0);
 	}
 	grow_pile(s, dt);
 
@@ -791,7 +992,8 @@ static void set_ledge_params(struct spazz_snow *s, float dt, bool reset)
 	/* a little over two screen heights per second squared */
 	gs_effect_set_float(s->p_gravity, 2.2f * (float)s->height);
 	/* a full cap in about a minute and a half at 1x */
-	gs_effect_set_float(s->p_fill, dt * s->amount * s->ledge_speed / 90.0f);
+	gs_effect_set_float(s->p_fill, dt * s->e_amount * s->ledge_speed / 90.0f);
+	gs_effect_set_float(s->p_melt, s->fx[FX_MELT]);
 	gs_effect_set_float(s->p_reset, reset ? 1.0f : 0.0f);
 	gs_effect_set_float(s->p_lseed, s->lseed);
 }
@@ -918,13 +1120,15 @@ static void snow_render(void *data, gs_effect_t *unused)
 	gs_effect_set_texture(s->p_pile, s->pile_tex);
 	gs_effect_set_vec2(s->p_size, &size);
 	gs_effect_set_float(s->p_t, (float)s->t);
-	gs_effect_set_float(s->p_amount, s->amount);
-	gs_effect_set_float(s->p_flake, s->flake_size);
-	gs_effect_set_float(s->p_fall, s->fall);
-	gs_effect_set_float(s->p_wind, s->wind);
+	gs_effect_set_float(s->p_amount, s->e_amount);
+	gs_effect_set_float(s->p_flake, s->e_flake);
+	gs_effect_set_float(s->p_fall, s->e_fall);
+	gs_effect_set_float(s->p_wind, s->e_wind);
+	gs_effect_set_float(s->p_fallpos, (float)s->fallpos);
+	gs_effect_set_float(s->p_windpos, (float)s->windpos);
 	gs_effect_set_float(s->p_sway, s->sway);
 	gs_effect_set_float(s->p_soft, s->softness);
-	gs_effect_set_float(s->p_sparkle, s->sparkle);
+	gs_effect_set_float(s->p_sparkle, s->e_sparkle);
 	gs_effect_set_float(s->p_opacity, s->opacity);
 	gs_effect_set_float(s->p_pile_max, s->pile_height);
 	gs_effect_set_float(s->p_pile_on, s->pile_on ? 1.0f : 0.0f);
@@ -974,6 +1178,9 @@ static struct obs_source_info spazz_snow_info = {
 
 bool obs_module_load(void)
 {
+	/* the chat dock sends every chat message here */
+	signal_handler_add(obs_get_signal_handler(),
+			   "void spazz_chat_message(string text, string user, string platform)");
 	obs_register_source(&spazz_snow_info);
 	return true;
 }

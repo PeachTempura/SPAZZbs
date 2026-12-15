@@ -9,6 +9,8 @@ uniform float4x4 ViewProj;
 uniform texture2d pile_tex; // pile height per column, 0..1 of pile_max
 uniform float2 size;        // output size in pixels
 uniform float t;            // seconds
+uniform float fallpos;      // how far the snow has fallen (sum of fall speed over time)
+uniform float windpos;      // how far the wind has carried it
 uniform float amount;
 uniform float flake_size;
 uniform float fall;
@@ -38,6 +40,7 @@ uniform float gravity;    // px/s^2
 uniform float fill;       // share of a full cap added this frame
 uniform float reset;
 uniform float lseed;
+uniform float melt;       // 0..1: snow on things melts away
 
 #define LCOLS 480
 #define LROWS 270
@@ -88,17 +91,20 @@ float2 flake_layer(float2 uv, float depth, float seed)
 {
 	float aspect = size.x / max(size.y, 1.0);
 	float cells = lerp(5.0, 26.0, depth);
-	float speed = fall * lerp(0.3, 0.075, depth);
+	float speed = lerp(0.3, 0.075, depth);
 	float2 p = float2(uv.x * aspect, uv.y) * cells;
-	/* the field moves down (and with the wind) over time */
-	p.y -= t * speed * cells;
-	p.x -= t * speed * cells * wind * 0.8;
+	/* the field moves down (and with the wind); the distances are summed
+	 * up over time so speed and wind changes ease in without jumps */
+	p.y -= fallpos * speed * cells;
+	p.x -= windpos * speed * cells * 0.8;
 
 	float2 cell = floor(p);
 	float2 f = p - cell;
 	float2 h = hash22(cell + seed * 37.0);
+	/* flakes fade in and out as the amount changes, instead of popping */
 	float keep = saturate(amount * lerp(0.32, 0.7, depth));
-	if (hash12(cell + seed * 11.0 + 3.7) > keep)
+	float there = 1.0 - smoothstep(keep - 0.04, keep, hash12(cell + seed * 11.0 + 3.7));
+	if (there <= 0.0)
 		return float2(0.0, 0.0);
 
 	/* where it sits in its cell, fluttering side to side as it falls */
@@ -118,6 +124,7 @@ float2 flake_layer(float2 uv, float depth, float seed)
 	float a = 1.0 - smoothstep(r - edge, r + px, d);
 
 	float tw = step(0.86, hash12(cell + seed * 5.3)) * (0.5 + 0.5 * sin(t * (3.0 + 4.0 * h.x) + ph * 5.0));
+	a *= there;
 	return float2(a * lerp(1.0, 0.55, depth), tw * a);
 }
 
@@ -188,9 +195,13 @@ float4 PSState(VertData v_in) : TARGET
 		S = 0.0;
 		V = 0.0;
 	} else if (floor_px <= Y + 0.5) {
-		/* resting, or pushed up (a bounce, something moving up) */
-		Y = floor_px;
+		/* resting, or pushed up (a bounce, something moving up); small
+		 * rises (a wobbling water line) ease in */
+		Y = (Y - floor_px < 12.0) ? lerp(Y, floor_px, min(dt * 10.0, 1.0)) : floor_px;
 		V = 0.0;
+	} else if (V == 0.0 && floor_px - Y < 12.0) {
+		/* a small drop (waves, a shape wobbling): settle, don't fall */
+		Y = lerp(Y, floor_px, min(dt * 6.0, 1.0));
 	} else {
 		/* nothing holding it any more: it falls */
 		V = max(V, 1.0) + gravity * dt;
@@ -220,7 +231,8 @@ float4 PSState(VertData v_in) : TARGET
 		support = support / 12.0;
 
 		float shape = 0.65 + 0.35 * vnoise1(float(c) * 0.06);
-		float cap = ledge_px * shape * hold * sqrt(saturate(support * 1.15));
+		/* narrow tops (glass walls, thin edges) hold nothing */
+		float cap = ledge_px * shape * hold * smoothstep(0.3, 0.75, support) * (1.0 - melt);
 		if (S < cap) {
 			float room = 1.0 - pow(saturate(S / max(cap, 0.001)), 3.0);
 			S = min(cap, S + fill * ledge_px * max(room, 0.05));
@@ -229,21 +241,30 @@ float4 PSState(VertData v_in) : TARGET
 			S = max(cap, S - dt * ledge_px * 0.8);
 		}
 
-		/* settle into resting neighbours at the same height */
-		float4 a = state_at(c - 1);
-		float4 b = state_at(c + 1);
+		if (melt > 0.0)
+			S = max(0.0, S - dt * ledge_px * 0.6 * melt);
+
+		/* settle into resting neighbours at about the same height: both
+		 * the depth and the line it sits on even out, so a wavy or
+		 * see-through surface still gets a smooth layer */
 		float n = 0.0;
 		float sum = 0.0;
-		if (a.z == 0.0 && abs(a.x - Y) < 3.0) {
-			sum += a.y;
-			n += 1.0;
+		float ysum = 0.0;
+		for (int k = -3; k <= 3; k++) {
+			if (k != 0) {
+				float4 nb = state_at(c + k);
+				if (nb.z == 0.0 && abs(nb.x - Y) < 10.0) {
+					float w = 1.0 / abs(float(k));
+					sum += nb.y * w;
+					ysum += nb.x * w;
+					n += w;
+				}
+			}
 		}
-		if (b.z == 0.0 && abs(b.x - Y) < 3.0) {
-			sum += b.y;
-			n += 1.0;
-		}
-		if (n > 0.0)
+		if (n > 0.0) {
 			S += min(dt * 3.0, 0.3) * (sum / n - S);
+			Y = clamp(lerp(Y, ysum / n, min(dt * 4.0, 0.4)), floor_px - 5.0, floor_px + 4.0);
+		}
 	}
 	return float4(Y, max(S, 0.0), V, 1.0);
 }

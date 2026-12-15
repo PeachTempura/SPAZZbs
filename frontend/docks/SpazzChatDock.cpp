@@ -644,6 +644,20 @@ void SpazzChatView::Receive(const Message &m)
 	if (exiting) {
 		return;
 	}
+
+	/* let sources react to chat (SPAZZ Snow's "let it snow!") */
+	if (m.kind == KindChat || m.kind == KindPaid) {
+		static const char *names[] = {"youtube", "kick", "twitch", "rumble", "x"};
+		calldata_t cd;
+		calldata_init(&cd);
+		calldata_set_string(&cd, "text", m.text.c_str());
+		calldata_set_string(&cd, "user", m.user.c_str());
+		calldata_set_string(&cd, "platform",
+				    (m.platform >= 0 && m.platform < PlatformCount) ? names[m.platform] : "");
+		signal_handler_signal(obs_get_signal_handler(), "spazz_chat_message", &cd);
+		calldata_free(&cd);
+	}
+
 	incoming.push_back(m);
 	if (incoming.size() > size_t(kMaxMessages)) {
 		incoming.erase(incoming.begin(), incoming.end() - kMaxMessages);
