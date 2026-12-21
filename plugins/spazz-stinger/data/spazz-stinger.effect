@@ -34,6 +34,19 @@ uniform float u_p6;
 uniform float u_p7;
 uniform float u_p8;
 
+/* words (styles that have them): white text on transparent, and each
+ * texture's width / height, 0 when empty */
+uniform texture2d u_t1;
+uniform texture2d u_t2;
+uniform texture2d u_t3;
+uniform texture2d u_t4;
+uniform texture2d u_t5;
+uniform texture2d u_t6;
+uniform texture2d u_t7;
+uniform texture2d u_t8;
+uniform float4 u_ta;
+uniform float4 u_tb;
+
 sampler_state lin_clamp {
 	Filter   = Linear;
 	AddressU = Clamp;
@@ -965,6 +978,408 @@ float4 PSSmoke(VertData v_in) : TARGET
 
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* BREAKING NEWS                                                       */
+/* c1 alarm colour, c2 serious colour, c3 accent, c4 headline bar      */
+/* p1 shake, p2 globe and rays, p3 flashes, p4 text size, p5 slab tilt */
+/* (degrees); p6/p7 are the sound, handled in spazz-stinger.c          */
+/* u_t1..u_t8 are the words, drawn white by text sources; u_ta/u_tb    */
+/* hold each word texture's width / height (0 = no word)               */
+/*                                                                     */
+/* Everything is laid nOut on a 1920 x 1080 design stage, centred. The  */
+/* design timeline is 2.4 s long with the swap at 1.0 s; T maps the    */
+/* transition onto it so the swap always lands on the cut.             */
+
+float nLin(float x, float a, float b)
+{
+	return saturate((x - a) / (b - a));
+}
+
+float nEaseOut(float x)
+{
+	float y = 1.0 - x;
+	return 1.0 - y * y * y;
+}
+
+float nEaseIn(float x)
+{
+	return x * x * x;
+}
+
+/* overshoots, then settles */
+float nBack(float x)
+{
+	float y = x - 1.0;
+	return 1.0 + 2.9 * y * y * y + 1.9 * y * y;
+}
+
+float2 nRot(float2 p, float a)
+{
+	float c = cos(a);
+	float s = sin(a);
+	return float2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+
+float newsT()
+{
+	if (t < cut)
+		return t / max(cut, 0.001);
+	return 1.0 + (t - cut) / max(1.0 - cut, 0.001) * 1.4;
+}
+
+/* hit = 1 right on the beat, then dies away */
+float nHit(float T, float at, float speed)
+{
+	if (T < at)
+		return 0.0;
+	return exp(-(T - at) * speed);
+}
+
+float wordAspect(float i)
+{
+	if (i < 0.5)
+		return u_ta.x;
+	if (i < 1.5)
+		return u_ta.y;
+	if (i < 2.5)
+		return u_ta.z;
+	if (i < 3.5)
+		return u_ta.w;
+	if (i < 4.5)
+		return u_tb.x;
+	if (i < 5.5)
+		return u_tb.y;
+	if (i < 6.5)
+		return u_tb.z;
+	return u_tb.w;
+}
+
+float wordAlpha(float i, float2 q)
+{
+	if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0)
+		return 0.0;
+	if (i < 0.5)
+		return u_t1.SampleLevel(lin_clamp, q, 0.0).a;
+	if (i < 1.5)
+		return u_t2.SampleLevel(lin_clamp, q, 0.0).a;
+	if (i < 2.5)
+		return u_t3.SampleLevel(lin_clamp, q, 0.0).a;
+	if (i < 3.5)
+		return u_t4.SampleLevel(lin_clamp, q, 0.0).a;
+	if (i < 4.5)
+		return u_t5.SampleLevel(lin_clamp, q, 0.0).a;
+	if (i < 5.5)
+		return u_t6.SampleLevel(lin_clamp, q, 0.0).a;
+	if (i < 6.5)
+		return u_t7.SampleLevel(lin_clamp, q, 0.0).a;
+	return u_t8.SampleLevel(lin_clamp, q, 0.0).a;
+}
+
+/* a text gline is drawn this much taller than its font size */
+float nLineH(float size)
+{
+	return size * 1.22;
+}
+
+float nTextW(float i, float size)
+{
+	return nLineH(size) * wordAspect(i);
+}
+
+/* width of a word's box, 0 when the word is empty */
+float nBoxW(float i, float size, float pad)
+{
+	if (wordAspect(i) <= 0.0)
+		return 0.0;
+	return nTextW(i, size) + pad * 2.0;
+}
+
+/* a word on a box (or bare, useBox 0), centred on lp = 0; skew slants it
+ * like italics. Returns colour and coverage. */
+float4 nWordBox(float2 lp, float i, float size, float pad, float skew, float3 boxCol, float3 txtCol, float useBox,
+		float aa)
+{
+	if (wordAspect(i) <= 0.0)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	lp.x -= skew * lp.y;
+	float qh = nLineH(size);
+	float qw = nTextW(i, size);
+	float a = wordAlpha(i, lp / float2(qw, qh) + float2(0.5, 0.5));
+	if (useBox < 0.5)
+		return float4(txtCol, a);
+	float2 h = float2(qw * 0.5 + pad, size * 0.62 + pad * 0.6);
+	float2 e = abs(lp) - h;
+	float cov = saturate(0.5 - max(e.x, e.y) / aa);
+	return float4(lerp(boxCol, txtCol, a), max(cov, a));
+}
+
+float3 nOver(float3 c, float4 e, float f)
+{
+	return lerp(c, e.rgb, saturate(e.a * f));
+}
+
+/* distance to an ellipse outline (approximate, good for thin lines) */
+float nEllDist(float2 p, float2 r)
+{
+	float2 pr = p / r;
+	float l = max(length(pr), 0.0001);
+	float2 g = pr / (r * l);
+	return abs(l - 1.0) / max(length(g), 0.0001);
+}
+
+/* one of the big slanted bands; dir 1 comes from the left, -1 from the right */
+float4 nSlab(float2 d, float T, float dir, float offset, float3 c, float3 cD, float3 gold, float tilt, float aa)
+{
+	float pin = nEaseOut(nLin(T - offset, 0.0, 0.42));
+	float pout = nEaseIn(nLin(T - offset * 0.5, 1.45, 1.95));
+	if (pin <= 0.0 || pout >= 1.0)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	float x = dir * (-3072.0 * (1.0 - pin)) + dir * (3072.0 * pout);
+	float2 lp = nRot(d - float2(960.0 + x, 540.0), tilt * dir);
+
+	float hh = 669.6;
+	float yy = -810.0;
+	if (dir < 0.0) {
+		hh = 756.0;
+		yy = -54.0;
+	}
+	float cov = saturate(0.5 - max(yy - lp.y, lp.y - (yy + hh)) / aa);
+	if (abs(lp.x) > 2304.0 || cov <= 0.0)
+		return float4(0.0, 0.0, 0.0, 0.0);
+
+	float3 col = lerp(c, cD, saturate((lp.y + 1080.0) / 2160.0));
+
+	/* gold edge */
+	float ey = yy;
+	if (dir > 0.0)
+		ey = yy + hh - 10.0;
+	col = lerp(col, gold, saturate(0.5 - max(ey - lp.y, lp.y - (ey + 10.0)) / aa));
+
+	/* speed streaks while it moves */
+	float speed = max(1.0 - pin, pout);
+	if (speed > 0.02) {
+		float row = floor((lp.y - yy) / 14.0);
+		if (hash12(float2(row, dir * 3.0 + 1.0)) < 0.45) {
+			float sx = -2304.0 + hash12(float2(row, 5.0 + dir)) * 4608.0;
+			float len = 300.0 + 900.0 * hash12(float2(row, 9.0 + dir));
+			float th = 3.0 + 6.0 * hash12(float2(row, 13.0 + dir));
+			float ry = lp.y - yy - row * 14.0;
+			if (lp.x > sx && lp.x < sx + len && ry < th) {
+				float3 sc = float3(1.0, 1.0, 1.0);
+				if (glmod(row, 3.0) < 1.0)
+					sc = gold;
+				col = lerp(col, sc, min(1.0, speed * 1.5) * 0.6);
+			}
+		}
+	}
+	return float4(col, cov);
+}
+
+float4 PSNews(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float3 col = sceneAt(uv);
+	float k = res.y / 1080.0;
+	float T = newsT();
+	float aa = 1.2 / k;
+	float sz = u_p4;
+
+	float3 white = float3(1.0, 1.0, 1.0);
+	float3 cHot = gen(u_c1);
+	float3 cHotD = gen(u_c1 * 0.55);
+	float3 cDeep = gen(u_c2);
+	float3 cDeepD = gen(u_c2 * 0.42);
+	float3 cGlow = gen(saturate(u_c2 * 1.9 + float3(0.03, 0.03, 0.05)));
+	float3 cLine = gen(saturate(lerp(u_c2 * 2.0, float3(0.44, 0.66, 1.0), 0.7)));
+	float3 cGold = gen(u_c3);
+	float3 cPaper = gen(u_c4);
+	float tilt = u_p5 * 0.0174533;
+
+	/* the dramatic shake on each hit */
+	float sk = nHit(T, 0.46, 14.0) + nHit(T, 0.74, 14.0) + nHit(T, 1.02, 14.0);
+	float fr = floor(T * 60.0);
+	float2 shake = float2(hash12(float2(fr, 3.1)) - 0.5, hash12(float2(fr, 9.7)) - 0.5) * float2(34.0, 22.0) * sk *
+		       u_p1;
+	float2 d = (uv * res - res * 0.5) / k + float2(960.0, 540.0) - shake;
+
+	/* backdrop: deep blue, turning light rays, a wireframe globe */
+	float cover = nLin(T, 0.30, 0.46) * (1.0 - nLin(T, 1.42, 1.58));
+	if (cover > 0.0) {
+		float2 q = d - float2(960.0, 540.0);
+		float f = saturate((length(q) - 50.0) / 1294.0);
+		float3 bg = lerp(cDeep, cDeepD, saturate((f - 0.55) / 0.45));
+		if (f < 0.55)
+			bg = lerp(cGlow, cDeep, f / 0.55);
+
+		float seg = (atan2(q.y, q.x) - T * 0.6) / 0.2617994;
+		float idx = floor(seg + 0.5);
+		float off = abs(seg - idx) * 0.2617994;
+		float ray = 1.0 - smoothstep(0.044, 0.05, off);
+		float3 rayCol = white;
+		if (glmod(idx, 2.0) < 1.0)
+			rayCol = cGold;
+		bg = lerp(bg, rayCol, ray * 0.07 * u_p2);
+
+		float gr = 300.0 + 260.0 * nEaseOut(nLin(T, 0.3, 1.5));
+		float2 g = d - float2(960.0, 560.0);
+		float dist = abs(length(g) - gr);
+		for (int i = 1; i < 6; i++) {
+			float yy = -gr + 2.0 * gr * float(i) / 6.0;
+			float w = sqrt(max(gr * gr - yy * yy, 1.0));
+			dist = min(dist, nEllDist(g - float2(0.0, yy), float2(w, w * 0.18)));
+		}
+		for (int j = 0; j < 8; j++) {
+			float a = frac(float(j) / 8.0 + T * 0.35) * 3.14159265;
+			dist = min(dist, nEllDist(g, float2(max(abs(cos(a)) * gr, 0.5), gr)));
+		}
+		float gline = 1.0 - smoothstep(1.5 - aa * 0.5, 1.5 + aa * 0.5, dist);
+		bg = lerp(bg, cLine, gline * 0.55 * saturate(u_p2));
+
+		col = lerp(col, bg, cover);
+	}
+
+	/* the two big slabs */
+	col = nOver(col, nSlab(d, T, 1.0, 0.0, cHot, cHotD, cGold, tilt, aa), 1.0);
+	col = nOver(col, nSlab(d, T, -1.0, 0.06, cDeep, cDeepD, cGold, tilt, aa), 1.0);
+
+	float nOut = nEaseIn(nLin(T, 1.45, 1.95));
+	float exitX = 2688.0 * nOut;
+	if (nOut < 1.0) {
+		/* the two big words, side by side, shrunk to fit if they're long */
+		float s1 = 210.0 * sz;
+		float pad = 34.0 * sz;
+		float w1 = nBoxW(0.0, s1, pad);
+		float w2 = nBoxW(1.0, s1, pad);
+		float gap = 0.0;
+		if (w1 > 0.0 && w2 > 0.0)
+			gap = 70.0 * sz;
+		float total = w1 + gap + w2;
+		float fit = min(1.0, 1800.0 / max(total, 1.0));
+		float x1 = 960.0 - total * fit * 0.5 + w1 * fit * 0.5;
+		float x2 = 960.0 + total * fit * 0.5 - w2 * fit * 0.5;
+
+		/* word 1 slams in from huge */
+		float b = nLin(T, 0.40, 0.50);
+		if (b > 0.0) {
+			float s = (1.0 + 2.6 * (1.0 - nEaseOut(b))) * fit;
+			float2 lp = (d - float2(x1 - exitX, 330.0)) / s;
+			col = nOver(col, nWordBox(lp, 0.0, s1, pad, -0.18, cHot, cPaper, 1.0, aa / s), min(1.0, b * 3.0));
+		}
+
+		/* word 2 a beat later, with a glint */
+		float n = nLin(T, 0.68, 0.78);
+		if (n > 0.0) {
+			float s = (1.0 + 2.2 * (1.0 - nEaseOut(n))) * fit;
+			float2 lp = (d - float2(x2 + exitX, 330.0)) / s;
+			float4 e = nWordBox(lp, 1.0, s1, pad, -0.18, cGold, cDeepD, 1.0, aa / s);
+			float tw = nTextW(1.0, s1);
+			float gx = -tw + 2.6 * tw * nLin(T, 0.85, 1.25);
+			float glint = 1.0 - smoothstep(0.0, 60.0, abs(lp.x + 0.18 * lp.y - gx));
+			e.rgb = min(e.rgb + white * glint * 0.8 * nLin(T, 0.84, 0.86), white);
+			col = nOver(col, e, min(1.0, n * 3.0));
+		}
+
+		/* the headline bar, typing itself in */
+		float hl = nLin(T, 0.80, 1.12);
+		if (hl > 0.0 && wordAspect(2.0) > 0.0) {
+			float hs = 92.0 * sz;
+			float qh = nLineH(hs);
+			float qw = nTextW(2.0, hs);
+			float hfit = min(1.0, 1800.0 / (qw + 80.0 * sz));
+			float2 p = (d - float2(960.0 - exitX * 0.6, 584.0 * 1.0)) / hfit;
+			float bx = qw * 0.5 + 40.0 * sz;
+			float by = 64.0 * sz;
+			float2 e = abs(p) - float2(bx, by);
+			float bar = saturate(0.5 - max(e.x, e.y) * hfit / aa);
+			float3 bc = cPaper;
+			if (p.x < -bx + 18.0 * sz)
+				bc = cHot;
+			float steps = max(1.0, floor(qw / (qh * 0.42)));
+			float reveal = -qw * 0.5 + qw * ceil(hl * steps) / steps;
+			float ta = wordAlpha(2.0, (p - float2(0.0, 2.0 * sz)) / float2(qw, qh) + float2(0.5, 0.5));
+			if (p.x > reveal)
+				ta = 0.0;
+			if (hl < 1.0 && glmod(floor(T * 12.0), 2.0) < 1.0 && abs(p.x - reveal - 4.0 * sz) < 3.0 * sz &&
+			    abs(p.y) < qh * 0.32)
+				ta = 1.0;
+			bc = lerp(bc, cDeepD, ta);
+			col = lerp(col, bc, bar);
+		}
+
+		/* the pop-up tags */
+		for (int m = 0; m < 3; m++) {
+			float wi = 3.0 + float(m);
+			float at = 0.56;
+			float2 pos = float2(330.0, 760.0);
+			float rot = -0.10;
+			float ts = 62.0 * sz;
+			float3 boxC = cHot;
+			float3 txtC = cPaper;
+			if (m == 1) {
+				at = 0.98;
+				pos = float2(1380.0, 925.0);
+				rot = -0.07;
+				boxC = cPaper;
+				txtC = cDeepD;
+			}
+			if (m == 2) {
+				at = 1.10;
+				pos = float2(960.0, 790.0);
+				rot = 0.0;
+				ts = 96.0 * sz;
+				boxC = cGold;
+				txtC = cDeepD;
+			}
+			float tk = nLin(T, at, at + 0.07);
+			float hw = nBoxW(wi, ts, 16.0 * sz) * 0.5;
+			if (tk > 0.0 && hw > 0.0) {
+				float s = max(nBack(tk), 0.001);
+				pos.x = clamp(pos.x, min(hw + 40.0, 960.0), max(1880.0 - hw, 960.0));
+				if (pos.x < 959.0)
+					pos.x -= exitX;
+				else
+					pos.x += exitX;
+				float2 lp = nRot(d - pos, -rot) / s;
+				col = nOver(col, nWordBox(lp, wi, ts, 16.0 * sz, 0.0, boxC, txtC, 1.0, aa / s), 1.0);
+			}
+		}
+
+		/* the corner: a blinking tag and the network name */
+		if (T > 0.45) {
+			float2 c0 = d + float2(exitX, 0.0);
+			float lw = nTextW(7.0, 48.0);
+			float right = 156.0 + lw;
+			if (glmod(floor(T * 4.0), 2.0) < 1.0) {
+				float2 e = abs(c0 - float2((90.0 + right) * 0.5, 121.0)) - float2((right - 90.0) * 0.5, 31.0);
+				col = lerp(col, cHot, saturate(0.5 - max(e.x, e.y) / aa));
+				col = lerp(col, cPaper, saturate(0.5 - (length(c0 - float2(118.0, 121.0)) - 11.0) / aa));
+				col = nOver(col, nWordBox(c0 - float2(140.0 + lw * 0.5, 123.0), 7.0, 48.0, 0.0, 0.0, cPaper, cPaper,
+							 0.0, aa),
+					    1.0);
+			}
+			float nw = nTextW(6.0, 48.0);
+			col = nOver(col, nWordBox(c0 - float2(right + 22.0 + nw * 0.5, 123.0), 6.0, 48.0, 0.0, 0.0, cGold,
+						  cGold, 0.0, aa),
+				    1.0);
+		}
+	}
+
+	/* the last gold swipe as it all leaves */
+	float sw = nLin(T, 1.55, 2.25);
+	if (sw > 0.0 && sw < 1.0) {
+		float2 lp = nRot(d - float2(-400.0 + 2720.0 * nEaseOut(sw), 540.0), 0.12);
+		float band = saturate(1.0 - abs(lp.x) / 300.0);
+		col = lerp(col, gen(lerp(u_c3, float3(1.0, 1.0, 1.0), 0.25)), band * 0.9 * sin(sw * 3.14159265));
+	}
+
+	/* white flashes on the hits; one lands right on the swap */
+	float fl = max(max(nHit(T, 0.40, 18.0), nHit(T, 0.68, 18.0)), nHit(T, 1.0, 18.0));
+	fl = max(fl, 0.9 * exp(-abs(T - 1.46) * 30.0));
+	col = lerp(col, white, saturate(fl * 0.75 * u_p3));
+
+	return finish(col);
+}
+
 technique Matrix
 {
 	pass
@@ -1052,5 +1467,14 @@ technique Smoke
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSSmoke(v_in);
+	}
+}
+
+technique News
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSNews(v_in);
 	}
 }

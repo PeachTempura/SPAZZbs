@@ -27,6 +27,7 @@
 
 #include <obs-module.h>
 #include <graphics/graphics.h>
+#include <graphics/vec4.h>
 #include <util/dstr.h>
 #include <util/threading.h>
 #include <math.h>
@@ -46,6 +47,8 @@ MODULE_EXPORT const char *obs_module_description(void)
 #define T_(s) obs_module_text(s)
 
 #define SLOT_COUNT 12
+#define WORD_COUNT 8 /* text slots t1..t8; slot 20 is the font */
+#define WORD_LEN 160
 
 struct stg_vals {
 	int style;
@@ -54,6 +57,7 @@ struct stg_vals {
 	bool audio_fade;
 	float seed;
 	double v[STG_PARAM_COUNT];
+	char words[WORD_COUNT + 1][WORD_LEN]; /* t1..t8, then the font */
 };
 
 struct spazz_stinger {
@@ -62,6 +66,18 @@ struct spazz_stinger {
 
 	gs_eparam_t *p_tex_a, *p_tex_b, *p_has_a, *p_has_b, *p_t, *p_cut, *p_res, *p_time, *p_seed, *p_lin;
 	gs_eparam_t *p_slot[SLOT_COUNT];
+	gs_eparam_t *p_word[WORD_COUNT], *p_ta, *p_tb;
+
+	/* words drawn by private text sources into textures (styles with words) */
+	obs_source_t *word_src[WORD_COUNT];
+	gs_texrender_t *word_tex[WORD_COUNT];
+	float word_aspect[WORD_COUNT];
+	char word_set[WORD_COUNT + 1][WORD_LEN]; /* what the text sources show now */
+
+	/* a sound played with the transition (news sting) */
+	obs_source_t *sound;
+	int sound_kind;
+	bool transitioning;
 
 	pthread_mutex_t mutex;
 	struct stg_vals vals;
@@ -133,6 +149,8 @@ static void set_param(obs_data_t *s, int i, double value)
 	case STG_SELECT:
 		obs_data_set_int(s, p->key, (long long)value);
 		break;
+	case STG_TEXT:
+		break;
 	}
 }
 
@@ -146,6 +164,9 @@ static void apply_preset(obs_data_t *s, int idx)
 
 	for (int i = 0; i < STG_PARAM_COUNT; i++) {
 		set_param(s, i, stg_params[i].def);
+		if (stg_params[i].type == STG_TEXT) {
+			obs_data_set_string(s, stg_params[i].key, stg_params[i].def_text);
+		}
 	}
 
 	obs_data_set_string(s, "style", pr->style);
@@ -153,7 +174,9 @@ static void apply_preset(obs_data_t *s, int idx)
 	obs_data_set_int(s, "cut", pr->cut_percent);
 	for (int k = 0; k < pr->count; k++) {
 		int i = param_index(pr->vals[k].key);
-		if (i >= 0) {
+		if (i >= 0 && stg_params[i].type == STG_TEXT) {
+			obs_data_set_string(s, stg_params[i].key, pr->vals[k].text ? pr->vals[k].text : "");
+		} else if (i >= 0) {
 			set_param(s, i, pr->vals[k].value);
 		}
 	}
@@ -161,6 +184,170 @@ static void apply_preset(obs_data_t *s, int idx)
 
 /* ------------------------------------------------------------------------ */
 /* source callbacks                                                          */
+
+/* ------------------------------------------------------------------------ */
+/* words and sound (the Breaking News style)                                 */
+
+/* the newest text source this build has: GDI+ on Windows, FreeType elsewhere */
+static const char *text_source_id(bool *gdiplus)
+{
+	static const char *ids[] = {"text_gdiplus_v3", "text_gdiplus_v2", "text_gdiplus", "text_ft2_source_v2",
+					"text_ft2_source"};
+	for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+		if (obs_source_get_display_name(ids[i])) {
+			*gdiplus = strncmp(ids[i], "text_gdiplus", 12) == 0;
+			return ids[i];
+		}
+	}
+	return NULL;
+}
+
+static void word_settings(obs_data_t *ts, const char *text, const char *font, bool gdiplus)
+{
+	obs_data_t *f = obs_data_create();
+	obs_data_set_string(f, "face", font && *font ? font : "Impact");
+	obs_data_set_string(f, "style", "Regular");
+	obs_data_set_int(f, "size", 200);
+	obs_data_set_int(f, "flags", 0);
+	obs_data_set_obj(ts, "font", f);
+	obs_data_release(f);
+	obs_data_set_string(ts, "text", text);
+	if (gdiplus) {
+		obs_data_set_int(ts, "color", 0xFFFFFF);
+		obs_data_set_int(ts, "opacity", 100);
+		obs_data_set_bool(ts, "antialiasing", true);
+	} else {
+		obs_data_set_int(ts, "color1", 0xFFFFFFFF);
+		obs_data_set_int(ts, "color2", 0xFFFFFFFF);
+	}
+}
+
+/* make or change the text sources for the current style's words */
+static void update_words(struct spazz_stinger *s, const struct stg_vals *v)
+{
+	bool gdiplus = false;
+	const char *id = text_source_id(&gdiplus);
+	const char *font = v->words[WORD_COUNT];
+	const bool font_changed = strcmp(font, s->word_set[WORD_COUNT]) != 0;
+
+	for (int i = 0; i < WORD_COUNT; i++) {
+		const char *text = v->words[i];
+		if (!*text) {
+			pthread_mutex_lock(&s->mutex);
+			obs_source_t *old = s->word_src[i];
+			s->word_src[i] = NULL;
+			pthread_mutex_unlock(&s->mutex);
+			obs_source_release(old);
+			s->word_set[i][0] = 0;
+			continue;
+		}
+		if (!id || (s->word_src[i] && !font_changed && strcmp(text, s->word_set[i]) == 0)) {
+			continue;
+		}
+		obs_data_t *ts = obs_data_create();
+		word_settings(ts, text, font, gdiplus);
+		if (s->word_src[i]) {
+			obs_source_update(s->word_src[i], ts);
+		} else {
+			obs_source_t *src = obs_source_create_private(id, "SPAZZ Stinger words", ts);
+			pthread_mutex_lock(&s->mutex);
+			s->word_src[i] = src;
+			pthread_mutex_unlock(&s->mutex);
+		}
+		obs_data_release(ts);
+		snprintf(s->word_set[i], WORD_LEN, "%s", text);
+	}
+	snprintf(s->word_set[WORD_COUNT], WORD_LEN, "%s", font);
+}
+
+static double style_value(const struct stg_vals *v, const char *key, double fallback)
+{
+	for (int i = 0; i < STG_PARAM_COUNT; i++) {
+		if (stg_params[i].style == v->style && strcmp(stg_params[i].key, key) == 0) {
+			return v->v[i];
+		}
+	}
+	return fallback;
+}
+
+static void update_sound(struct spazz_stinger *s, const struct stg_vals *v)
+{
+	const int kind = (int)style_value(v, "n_sound", 0.0);
+	if (kind != s->sound_kind) {
+		pthread_mutex_lock(&s->mutex);
+		obs_source_t *old = s->sound;
+		s->sound = NULL;
+		pthread_mutex_unlock(&s->mutex);
+		if (old) {
+			if (s->transitioning) {
+				obs_source_remove_active_child(s->source, old);
+			}
+			obs_source_release(old);
+		}
+		s->sound_kind = kind;
+
+		char *path = kind == 1 ? obs_module_file("sounds/news-sting.wav") : NULL;
+		if (path) {
+			obs_data_t *ms = obs_data_create();
+			obs_data_set_string(ms, "local_file", path);
+			obs_data_set_bool(ms, "looping", false);
+			obs_data_set_bool(ms, "full_decode", true);
+			obs_data_set_bool(ms, "is_stinger", true);
+			obs_data_set_bool(ms, "restart_on_activate", false);
+			obs_source_t *snd = obs_source_create_private("ffmpeg_source", "SPAZZ Stinger sound", ms);
+			obs_data_release(ms);
+			pthread_mutex_lock(&s->mutex);
+			s->sound = snd;
+			pthread_mutex_unlock(&s->mutex);
+			bfree(path);
+		}
+	}
+	if (s->sound) {
+		obs_source_set_volume(s->sound, (float)style_value(v, "n_volume", 1.0));
+	}
+}
+
+static obs_source_t *get_sound(struct spazz_stinger *s)
+{
+	pthread_mutex_lock(&s->mutex);
+	obs_source_t *snd = s->sound ? obs_source_get_ref(s->sound) : NULL;
+	pthread_mutex_unlock(&s->mutex);
+	return snd;
+}
+
+/* draw each word into its own texture (graphics thread) */
+static void render_words(struct spazz_stinger *s)
+{
+	for (int i = 0; i < WORD_COUNT; i++) {
+		pthread_mutex_lock(&s->mutex);
+		obs_source_t *src = s->word_src[i] ? obs_source_get_ref(s->word_src[i]) : NULL;
+		pthread_mutex_unlock(&s->mutex);
+		s->word_aspect[i] = 0.0f;
+		if (!src) {
+			continue;
+		}
+		const uint32_t w = obs_source_get_width(src), h = obs_source_get_height(src);
+		if (w && h) {
+			if (!s->word_tex[i]) {
+				s->word_tex[i] = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+			}
+			gs_texrender_reset(s->word_tex[i]);
+			if (gs_texrender_begin(s->word_tex[i], w, h)) {
+				struct vec4 clear;
+				vec4_zero(&clear);
+				gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+				gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+				gs_blend_state_push();
+				gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+				obs_source_video_render(src);
+				gs_blend_state_pop();
+				gs_texrender_end(s->word_tex[i]);
+				s->word_aspect[i] = (float)w / (float)h;
+			}
+		}
+		obs_source_release(src);
+	}
+}
 
 static const char *stg_get_name(void *unused)
 {
@@ -196,6 +383,16 @@ static void stg_update(void *data, obs_data_t *settings)
 		case STG_SELECT:
 			v.v[i] = (double)obs_data_get_int(settings, p->key);
 			break;
+		case STG_TEXT:
+			v.v[i] = 0.0;
+			break;
+		}
+	}
+	memset(v.words, 0, sizeof(v.words));
+	for (int i = 0; i < STG_PARAM_COUNT; i++) {
+		const struct stg_param *p = &stg_params[i];
+		if (p->type == STG_TEXT && p->style == v.style && p->slot >= 12 && p->slot <= 12 + WORD_COUNT) {
+			snprintf(v.words[p->slot - 12], WORD_LEN, "%s", obs_data_get_string(settings, p->key));
 		}
 	}
 
@@ -204,6 +401,9 @@ static void stg_update(void *data, obs_data_t *settings)
 	pthread_mutex_lock(&s->mutex);
 	s->vals = v;
 	pthread_mutex_unlock(&s->mutex);
+
+	update_words(s, &v);
+	update_sound(s, &v);
 
 	/* a stinger has its own length; the dock's duration box is ignored */
 	obs_transition_enable_fixed(s->source, true, v.duration_ms);
@@ -225,6 +425,9 @@ static void stg_defaults(obs_data_t *settings)
 			break;
 		case STG_SELECT:
 			obs_data_set_default_int(settings, p->key, (long long)p->def);
+			break;
+		case STG_TEXT:
+			obs_data_set_default_string(settings, p->key, p->def_text);
 			break;
 		}
 	}
@@ -303,6 +506,9 @@ static void add_param(obs_properties_t *props, const struct stg_param *p)
 			obs_property_list_add_int(prop, p->options[o].label, p->options[o].value);
 		}
 		break;
+	case STG_TEXT:
+		prop = obs_properties_add_text(props, p->key, p->label, OBS_TEXT_DEFAULT);
+		break;
 	}
 	if (prop && p->tip) {
 		obs_property_set_long_description(prop, p->tip);
@@ -362,7 +568,17 @@ static void stg_destroy(void *data)
 	struct spazz_stinger *s = data;
 	obs_enter_graphics();
 	gs_effect_destroy(s->effect);
+	for (int i = 0; i < WORD_COUNT; i++) {
+		gs_texrender_destroy(s->word_tex[i]);
+	}
 	obs_leave_graphics();
+	for (int i = 0; i < WORD_COUNT; i++) {
+		obs_source_release(s->word_src[i]);
+	}
+	if (s->sound && s->transitioning) {
+		obs_source_remove_active_child(s->source, s->sound);
+	}
+	obs_source_release(s->sound);
 	pthread_mutex_destroy(&s->mutex);
 	bfree(s);
 }
@@ -406,6 +622,13 @@ static void *stg_create(obs_data_t *settings, obs_source_t *source)
 		for (int i = 0; i < SLOT_COUNT; i++) {
 			s->p_slot[i] = gs_effect_get_param_by_name(e, slots[i]);
 		}
+		for (int i = 0; i < WORD_COUNT; i++) {
+			char name[16];
+			snprintf(name, sizeof(name), "u_t%d", i + 1);
+			s->p_word[i] = gs_effect_get_param_by_name(e, name);
+		}
+		s->p_ta = gs_effect_get_param_by_name(e, "u_ta");
+		s->p_tb = gs_effect_get_param_by_name(e, "u_tb");
 	}
 
 	/* a brand new stinger starts from the preset it was made with (the
@@ -487,6 +710,22 @@ static void stg_draw(void *data, gs_texture_t *a, gs_texture_t *b, float t, uint
 		}
 	}
 
+	if (s->p_ta && s->p_tb) {
+		struct vec4 ta, tb;
+		vec4_set(&ta, s->word_aspect[0], s->word_aspect[1], s->word_aspect[2], s->word_aspect[3]);
+		vec4_set(&tb, s->word_aspect[4], s->word_aspect[5], s->word_aspect[6], s->word_aspect[7]);
+		gs_effect_set_vec4(s->p_ta, &ta);
+		gs_effect_set_vec4(s->p_tb, &tb);
+	}
+	for (int i = 0; i < WORD_COUNT; i++) {
+		if (s->p_word[i]) {
+			gs_texture_t *tex = s->word_aspect[i] > 0.0f && s->word_tex[i]
+							? gs_texrender_get_texture(s->word_tex[i])
+							: NULL;
+			gs_effect_set_texture(s->p_word[i], tex);
+		}
+	}
+
 	while (gs_effect_loop(s->effect, stg_styles[v->style].technique)) {
 		gs_draw_sprite(NULL, 0, cx, cy);
 	}
@@ -502,6 +741,8 @@ static void stg_video_render(void *data, gs_effect_t *effect)
 	pthread_mutex_lock(&s->mutex);
 	s->render = s->vals;
 	pthread_mutex_unlock(&s->mutex);
+
+	render_words(s);
 
 	const bool previous = gs_set_linear_srgb(true);
 	obs_transition_video_render2(s->source, stg_draw, NULL);
@@ -532,8 +773,82 @@ static bool stg_audio_render(void *data, uint64_t *ts_out, struct obs_source_aud
 			     size_t channels, size_t sample_rate)
 {
 	struct spazz_stinger *s = data;
-	return obs_transition_audio_render(s->source, ts_out, audio, mixers, channels, sample_rate, stg_mix_a,
-					   stg_mix_b);
+	obs_source_t *snd = s->transitioning ? get_sound(s) : NULL;
+	uint64_t ts = 0;
+	if (snd && !obs_source_audio_pending(snd)) {
+		ts = obs_source_get_audio_timestamp(snd);
+	}
+	const bool ok = obs_transition_audio_render(s->source, ts_out, audio, mixers, channels, sample_rate,
+							stg_mix_a, stg_mix_b);
+	if (!ts) {
+		obs_source_release(snd);
+		return ok;
+	}
+	if (!*ts_out || ts < *ts_out) {
+		*ts_out = ts;
+	}
+
+	/* the sting goes on top of both scenes */
+	struct obs_source_audio_mix child;
+	obs_source_get_audio_mix(snd, &child);
+	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+		if ((mixers & (1 << mix)) == 0) {
+			continue;
+		}
+		for (size_t ch = 0; ch < channels; ch++) {
+			float *out = audio->output[mix].data[ch];
+			const float *in = child.output[mix].data[ch];
+			for (size_t i = 0; i < AUDIO_OUTPUT_FRAMES; i++) {
+				out[i] += in[i];
+			}
+		}
+	}
+	obs_source_release(snd);
+	return true;
+}
+
+static void stg_transition_start(void *data)
+{
+	struct spazz_stinger *s = data;
+	obs_source_t *snd = get_sound(s);
+	if (snd) {
+		proc_handler_t *ph = obs_source_get_proc_handler(snd);
+		calldata_t cd = {0};
+		proc_handler_call(ph, "restart", &cd);
+		calldata_free(&cd);
+		if (!s->transitioning) {
+			obs_source_add_active_child(s->source, snd);
+		}
+	}
+	s->transitioning = true;
+	obs_source_release(snd);
+}
+
+static void stg_transition_stop(void *data)
+{
+	struct spazz_stinger *s = data;
+	obs_source_t *snd = get_sound(s);
+	if (snd && s->transitioning) {
+		obs_source_remove_active_child(s->source, snd);
+	}
+	s->transitioning = false;
+	obs_source_release(snd);
+}
+
+static void stg_enum_active(void *data, obs_source_enum_proc_t cb, void *param)
+{
+	struct spazz_stinger *s = data;
+	if (s->transitioning && s->sound) {
+		cb(s->source, s->sound, param);
+	}
+}
+
+static void stg_enum_all(void *data, obs_source_enum_proc_t cb, void *param)
+{
+	struct spazz_stinger *s = data;
+	if (s->sound) {
+		cb(s->source, s->sound, param);
+	}
 }
 
 static enum gs_color_space stg_get_color_space(void *data, size_t count, const enum gs_color_space *preferred_spaces)
@@ -562,6 +877,10 @@ static struct obs_source_info spazz_stinger_info = {
 	.get_properties = stg_properties,
 	.video_render = stg_video_render,
 	.audio_render = stg_audio_render,
+	.transition_start = stg_transition_start,
+	.transition_stop = stg_transition_stop,
+	.enum_active_sources = stg_enum_active,
+	.enum_all_sources = stg_enum_all,
 	.video_get_color_space = stg_get_color_space,
 };
 
