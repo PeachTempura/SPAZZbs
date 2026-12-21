@@ -87,10 +87,13 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background:
 #ticker .crawl span.sep { color: var(--gold); padding: 0 26px; }
 
 /* markets */
-#markets { width: 360px; height: 250px; background: var(--deep); border-top: 8px solid var(--gold); box-sizing: border-box; }
+#markets { width: max-content; min-width: 360px; max-width: 600px; background: var(--deep); border-top: 8px solid var(--gold);
+	box-sizing: border-box; overflow: hidden; padding-bottom: 4px; }
 #markets .head { height: 46px; padding: 0 16px; color: var(--gold); font-size: 32px; line-height: 50px; }
-#markets .row { font-family: FiraBold, Arial, sans-serif; height: 46px; padding: 0 16px; display: flex; justify-content: space-between; color: var(--paper);
+#markets .row { font-family: FiraBold, Arial, sans-serif; height: 46px; padding: 0 16px; display: flex; gap: 22px; color: var(--paper);
 	font-size: 26px; line-height: 46px; border-top: 1px solid rgba(255,255,255,0.12); }
+#markets .row .name { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#markets .row .val { flex: 0 0 auto; text-align: right; font-variant-numeric: tabular-nums; transition: color 0.5s; }
 #markets .up { color: #35e07a; } #markets .down { color: #ff4d5e; }
 
 /* weather */
@@ -214,9 +217,17 @@ function apply() {
 	for (const it of lines(E.markets.items).slice(0, 4)) {
 		const m = it.match(/^(.*?)\s*([▲▼])\s*(.*)$/);
 		const row = document.createElement('div'); row.className = 'row';
-		const a = document.createElement('span'); a.textContent = m ? m[1] : it;
-		const b = document.createElement('span');
-		if (m) { b.className = m[2] === '▲' ? 'up' : 'down'; b.textContent = m[2] + ' ' + m[3]; b.dataset.base = m[3]; }
+		const a = document.createElement('span'); a.className = 'name'; a.textContent = m ? m[1] : it;
+		const b = document.createElement('span'); b.className = 'val';
+		if (m) {
+			b.classList.add(m[2] === '▲' ? 'up' : 'down');
+			b.textContent = m[2] + ' ' + m[3];
+			b.dataset.base = m[3];
+			const num = parseFloat(m[3]);
+			b._mk = { now: num, from: num, to: num, t0: 0, dec: (m[3].split('.')[1] || '').replace(/\D/g, '').length, pct: m[3].includes('%') };
+			/* room for the widest number it can wobble to, so nothing jumps */
+			b.style.minWidth = (String(Math.abs(num * 1.04).toFixed(b._mk.dec)).length + 3) + 'ch';
+		}
 		row.append(a, b); rows.append(row);
 	}
 	clock();
@@ -232,21 +243,37 @@ function clock() {
 }
 setInterval(clock, 5000);
 
-/* the markets wobble around, as markets do */
+/* the markets wobble around, as markets do: each number glides to a new
+ * value near where it started, and the arrow follows which way it went */
 setInterval(() => {
-	for (const b of document.querySelectorAll('#markets .row span:last-child')) {
+	const now = performance.now();
+	for (const b of document.querySelectorAll('#markets .val')) {
+		const mk = b._mk;
+		if (!mk || isNaN(mk.now)) continue;
 		const base = parseFloat(b.dataset.base);
-		if (isNaN(base)) continue;
-		const v = base * (1 + (Math.random() - 0.5) * 0.06);
-		const up = Math.random() > 0.4 ? b.className === 'up' : b.className !== 'up';
-		b.className = up ? 'up' : 'down';
-		b.textContent = (up ? '▲ ' : '▼ ') + v.toFixed(2) + (b.dataset.base.includes('%') ? '%' : '');
+		mk.from = mk.now;
+		mk.to = base * (1 + (Math.random() - 0.5) * 0.06);
+		mk.t0 = now;
+		const up = mk.to >= mk.from;
+		b.classList.toggle('up', up);
+		b.classList.toggle('down', !up);
 	}
 }, 2500);
+function marketsTick(now) {
+	for (const b of document.querySelectorAll('#markets .val')) {
+		const mk = b._mk;
+		if (!mk || isNaN(mk.now)) continue;
+		const k = Math.min(1, (now - mk.t0) / 900);
+		mk.now = mk.from + (mk.to - mk.from) * (1 - Math.pow(1 - k, 3));
+		const txt = (b.classList.contains('up') ? '▲ ' : '▼ ') + mk.now.toFixed(mk.dec) + (mk.pct ? '%' : '');
+		if (b.textContent !== txt) b.textContent = txt;
+	}
+}
 
 let last = performance.now();
 function frame(now) {
 	const dt = Math.min(0.1, (now - last) / 1000); last = now;
+	marketsTick(now);
 	const crawl = $('#ticker .crawl');
 	const labelW = $('#ticker .label').offsetWidth;
 	if (crawlW > 0) {
