@@ -9,4 +9,6 @@ target_sources(
     docks/SpazzMusicDock.hpp
     docks/SpazzTransitionExtras.cpp
     docks/SpazzTransitionExtras.hpp
+    docks/SpazzVoiceDock.cpp
+    docks/SpazzVoiceDock.hpp
 )

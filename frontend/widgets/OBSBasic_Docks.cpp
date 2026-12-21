@@ -302,6 +302,11 @@ void OBSBasic::SetupSpazzTabs()
 		}
 	}
 
+	/* Audio Overlays goes wherever the transitions dock lives (Misc) */
+	if (!config_get_bool(App()->GetUserConfig(), "SPAZZbs", "VoiceDockPlaced")) {
+		PlaceSpazzVoiceDock();
+	}
+
 	/* the chat viewer, if it was made before the tabs were set up */
 	PlaceSpazzChatDock();
 
@@ -320,6 +325,22 @@ void OBSBasic::PlaceSpazzSponsorDock()
 
 	spazzTabs->PlaceInTab(spazzSponsorDock, QTStr("Sponsorcenter.TabName"));
 	config_set_bool(App()->GetUserConfig(), "SPAZZbs", "SponsorDockPlaced", true);
+}
+
+void OBSBasic::PlaceSpazzVoiceDock()
+{
+	if (!spazzTabs || !spazzVoiceDock) {
+		return;
+	}
+
+	SpazzDockTabPage *page = spazzTabs->PageForDock(ui->transitionsDock);
+	if (page) {
+		spazzTabs->MoveDockToPage(spazzVoiceDock, page);
+	} else {
+		spazzTabs->PlaceInTab(spazzVoiceDock, "Misc");
+	}
+	spazzVoiceDock->setVisible(true);
+	config_set_bool(App()->GetUserConfig(), "SPAZZbs", "VoiceDockPlaced", true);
 }
 
 void OBSBasic::PlaceSpazzChatDock(QDockWidget *dock)
