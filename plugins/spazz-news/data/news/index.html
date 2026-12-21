@@ -103,16 +103,28 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background:
 /* expert */
 #expert { width: 540px; height: 170px; background: var(--paper); border-left: 14px solid var(--hot); box-sizing: border-box; }
 #expert .head { height: 44px; padding: 0 18px; background: var(--deep); color: var(--gold); font-size: 30px; line-height: 46px; }
-#expert .text { padding: 12px 20px; color: var(--ink); font-size: 32px; line-height: 1.2; }
+#expert .text { padding: 10px 20px 0; color: var(--ink); font-size: 30px; line-height: 1.15; max-height: 72px; overflow: hidden;
+	transition: opacity 0.35s, transform 0.35s; }
+#expert .who { padding: 4px 20px 0; color: var(--hot); font-family: FiraBold, Arial, sans-serif; font-size: 22px;
+	white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: opacity 0.35s, transform 0.35s; }
+#expert.swap .text, #expert.swap .who { opacity: 0; transform: translateY(-10px); }
 
 /* viewer reactions */
 #reactions { width: 460px; height: 320px; background: rgba(3, 11, 36, 0.82); border-top: 8px solid var(--hot); box-sizing: border-box; overflow: hidden; }
 #reactions .head { height: 50px; padding: 0 16px; color: #fff; background: var(--hot); font-size: 32px; line-height: 52px; }
 #reactions .list { position: absolute; left: 0; right: 0; top: 50px; bottom: 0; padding: 6px 14px; overflow: hidden; }
-#reactions .msg { color: #fff; font-size: 24px; line-height: 1.25; margin: 8px 0; animation: pop 0.4s ease-out; }
+#reactions .msg { position: relative; color: #fff; font-size: 24px; line-height: 1.25; margin: 8px 0; padding: 4px 8px 4px 12px;
+	border-left: 5px solid var(--gold); background: rgba(255,255,255,0.06); animation: pop 0.55s cubic-bezier(.2,1.4,.4,1);
+	transition: opacity 0.5s, transform 0.5s; }
+#reactions .msg.live { border-left-color: var(--hot); background: rgba(255,255,255,0.12); }
+#reactions .msg.live:after { content: 'LIVE'; position: absolute; right: 6px; top: 4px; font-family: Anton, Impact, sans-serif;
+	font-size: 15px; padding: 0 5px; background: var(--hot); color: #fff; animation: blink 1.1s steps(1) infinite; }
 #reactions .msg b { color: var(--gold); }
-#reactions .msg i { color: rgba(255,255,255,0.6); font-style: normal; font-size: 18px; }
-@keyframes pop { from { transform: translateX(-30px); opacity: 0; } }
+#reactions .msg.old { opacity: 0.55; }
+#reactions .msg.gone { opacity: 0; transform: translateX(40px); }
+@keyframes pop { 0% { transform: translateX(-60px) scale(0.9); opacity: 0; } 60% { opacity: 1; } 100% { transform: none; } }
+#reactions .head:after { content: ''; display: inline-block; width: 12px; height: 12px; margin-left: 12px; border-radius: 50%;
+	background: #fff; vertical-align: middle; animation: blink 1.1s steps(1) infinite; }
 </style>
 </head>
 <body>
@@ -126,7 +138,7 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background:
 	<div class="el" id="ticker"><div class="label anton"></div><div class="crawl fira"></div></div>
 	<div class="el" id="markets"><div class="head anton">MARKETS</div><div class="rows"></div></div>
 	<div class="el" id="weather"><div class="temp anton"></div><div class="icon"></div><div class="text fira"></div></div>
-	<div class="el" id="expert"><div class="head anton">EXPERTS SAY</div><div class="text fira"></div></div>
+	<div class="el" id="expert"><div class="head anton">EXPERTS SAY</div><div class="text fira"></div><div class="who"></div></div>
 	<div class="el" id="reactions"><div class="head anton"></div><div class="list fira"></div></div>
 </div>
 <script>
@@ -181,7 +193,7 @@ function apply() {
 	$('#weather .temp').textContent = E.weather.temp;
 	$('#weather .icon').textContent = E.weather.icon || '⛅';
 	$('#weather .text').textContent = E.weather.text;
-	$('#expert .text').textContent = E.expert.text;
+	if (!expertStarted) showExpert(E.expert.text, '');
 	$('#reactions .head').textContent = E.reactions.label;
 
 	/* ticker: the items twice over, so the crawl loops without a gap */
@@ -245,23 +257,123 @@ function frame(now) {
 	requestAnimationFrame(frame);
 }
 
-/* viewer reactions from chat */
-function addReaction(user, text) {
+/* viewer reactions: real chat the moment it arrives, then every few
+ * seconds a random pick from recent chat, mixed with made-up eyewitnesses
+ * so the box never sits still */
+const FILLER = [
+	['Eyewitness', 'I saw the whole thing.'], ['Local Man', 'Unbelievable. Anyway.'],
+	['Concerned Mom', 'Is this educational?'], ['Guy In Background', 'Am I on TV right now?'],
+	['Anonymous Source', 'I was told there would be snacks.'], ['Local Woman', 'I heard a noise and I panicked.'],
+	['A Pigeon', 'Coo.'], ['Neighbor', 'They seemed quiet. Kept to themselves. Streamed a lot.'],
+	['Bystander', 'I came for the vibes, I stayed for the vibes.'], ['Retired Expert', 'Back in my day we had dial-up.'],
+	['Self-Proclaimed Insider', 'Big things coming. Can\'t say more.'], ['Unnamed Official', 'No comment. Also, hi mom.'],
+	['Witness #2', 'It all happened so fast. Then it kept happening.'], ['Tourist', 'Is this the line for the bathroom?'],
+	['Local Cat', '*knocks microphone off table*'], ['Weather Fan', 'I just think the weather is neat.'],
+	['Man On The Street', 'I don\'t know what\'s going on but I support it.'], ['Gamer', 'This is lore.'],
+	['Grandma', 'Turn it up, I can\'t hear the streamer.'], ['Very Online Teen', 'no thoughts, just content'],
+	['Chat Historian', 'Historians will call this "a moment".'], ['Startled Citizen', 'WHAT DO YOU MEAN "BREAKING"'],
+	['Off-Duty Mime', '...'], ['Professional Napper', 'Woke up for this. Worth it.'],
+];
+const POOL_MAX = 60;
+let pool = [];          /* recent chat: { user, text } */
+let lastShown = '';
+
+function addReaction(user, text, live) {
 	const list = $('#reactions .list');
-	const m = document.createElement('div'); m.className = 'msg';
+	const m = document.createElement('div');
+	m.className = 'msg' + (live ? ' live' : '');
 	const b = document.createElement('b'); b.textContent = (user || 'a viewer') + ': ';
 	const t = document.createElement('span'); t.textContent = '"' + String(text || '').slice(0, 140) + '"';
 	m.append(b, t);
 	list.prepend(m);
-	while (list.children.length > 6) list.lastChild.remove();
+	if (live) setTimeout(() => m.classList.remove('live'), 6000);
+	[...list.children].forEach((c, i) => c.classList.toggle('old', i >= 3));
+	while (list.children.length > 5) {
+		const last = list.lastChild;
+		if (last.classList.contains('gone')) { last.remove(); continue; }
+		last.classList.add('gone');
+		setTimeout(() => last.remove(), 500);
+		break;
+	}
 }
+
+function randomReaction() {
+	/* mostly real chat once there's some, filler otherwise */
+	const useChat = pool.length > 0 && Math.random() < Math.min(0.75, 0.25 + pool.length * 0.05);
+	let pick;
+	for (let tries = 0; tries < 5; tries++) {
+		pick = useChat ? pool[Math.floor(Math.random() * pool.length)]
+			       : { user: FILLER[Math.floor(Math.random() * FILLER.length)][0],
+				   text: FILLER[Math.floor(Math.random() * FILLER.length)][1] };
+		if (pick.user + pick.text !== lastShown) break;
+	}
+	lastShown = pick.user + pick.text;
+	addReaction(pick.user, pick.text, false);
+}
+
+/* experts say: your own quote, random chat with a very official title,
+ * and some stock expertise */
+const TITLES = ['Dr.', 'Professor', 'Chief Vibe Economist', 'Senior Analyst', 'Leading Expert', 'Nobel Hopeful',
+	'Esteemed Scholar', 'Certified Specialist', 'Head of Research', 'Distinguished Fellow', 'Former Astronaut',
+	'Licensed Professional', 'Lead Scientist', 'Renowned Historian', 'Top Strategist', 'Visiting Lecturer'];
+const EXPERT_FILLER = [
+	['"Further research is needed."', 'Dr. Ima Guesser'], ['"Correlation is not causation. Probably."', 'Prof. Stat Istics'],
+	['"We simply do not know. And that is beautiful."', 'Chief Philosopher'], ['"I would not have done that."', 'Senior Hindsight Analyst'],
+	['"It is what it is."', 'Leading Expert'], ['"The numbers are numbers."', 'Head of Math'],
+	['"No comment. Okay, one comment: wow."', 'Distinguished Fellow']];
+let expertStarted = false, lastExpert = '';
+function showExpert(text, who) {
+	const box = $('#expert');
+	box.classList.add('swap');
+	setTimeout(() => {
+		$('#expert .text').textContent = text;
+		$('#expert .who').textContent = who ? '— ' + who : '';
+		box.classList.remove('swap');
+	}, expertStarted ? 350 : 0);
+}
+function randomExpert() {
+	const r = Math.random();
+	let text, who;
+	if (pool.length && r < 0.6) {
+		const m = pool[Math.floor(Math.random() * pool.length)];
+		text = '"' + String(m.text).slice(0, 90) + '"';
+		const title = TITLES[Math.floor(Math.random() * TITLES.length)];
+		who = (title === 'Dr.' || title === 'Professor' ? title + ' ' + (m.user || 'Anonymous')
+			: (m.user || 'Anonymous') + ', ' + title);
+	} else if (r < 0.8 && cfg.el.expert.text) {
+		const q = String(cfg.el.expert.text).split(' — ');
+		text = q[0]; who = q[1] || '';
+	} else {
+		[text, who] = EXPERT_FILLER[Math.floor(Math.random() * EXPERT_FILLER.length)];
+	}
+	if (text + who === lastExpert) return;
+	lastExpert = text + who;
+	showExpert(text, who);
+}
+
 function placeholder() {
-	addReaction('Eyewitness', 'I saw the whole thing.');
-	addReaction('Local Man', 'Unbelievable. Anyway.');
+	(function nextExpert() {
+		const every = Math.max(3, +cfg.el.expert.every || 8);
+		setTimeout(() => { expertStarted = true; if (cfg.el.expert.on) randomExpert(); nextExpert(); },
+			   every * 1000 * (0.8 + Math.random() * 0.4));
+	})();
+	randomReaction();
+	randomReaction();
+	(function next() {
+		const every = Math.max(2, +cfg.el.reactions.every || 5);
+		setTimeout(() => { if (cfg.el.reactions.on) randomReaction(); next(); }, every * 1000 * (0.7 + Math.random() * 0.6));
+	})();
 }
 
 window.addEventListener('spazznews_config', e => { if (e.detail) { cfg = JSON.parse(JSON.stringify(DEFAULTS)); merge(cfg, e.detail); apply(); } });
-window.addEventListener('spazznews_chat', e => { const d = e.detail || {}; addReaction(d.user, d.text); });
+window.addEventListener('spazznews_chat', e => {
+	const d = e.detail || {};
+	if (!d.text) return;
+	pool.push({ user: d.user, text: d.text });
+	if (pool.length > POOL_MAX) pool.shift();
+	addReaction(d.user, d.text, true);
+	lastShown = (d.user || '') + d.text;
+});
 window.addEventListener('resize', fit);
 
 let fromAddress = {};

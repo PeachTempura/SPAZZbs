@@ -82,8 +82,18 @@ const std::vector<PieceSpec> &Specs()
 		 170,
 		 QColor(43, 111, 224),
 		 {{"temp", "Temperature", Line}, {"icon", "Icon (an emoji)", Line}, {"text", "Forecast", Line}}},
-		{"expert", "Experts say", 540, 170, QColor(230, 230, 235), {{"text", "Quote", Line}}},
-		{"reactions", "Viewer reactions (from chat)", 460, 320, QColor(122, 6, 16), {{"label", "Title", Line}}},
+		{"expert",
+		 "Experts say (and chat, with titles)",
+		 540,
+		 170,
+		 QColor(230, 230, 235),
+		 {{"text", "Your quote (Quote — Who)", Line}, {"every", "Seconds between quotes", Number}}},
+		{"reactions",
+		 "Viewer reactions (from chat)",
+		 460,
+		 320,
+		 QColor(122, 6, 16),
+		 {{"label", "Title", Line}, {"every", "Seconds between random reactions", Number}}},
 	};
 	return specs;
 }
@@ -539,9 +549,11 @@ void SpazzNewsEditor::ShowFields()
 				fields->addRow(QString::fromUtf8(f.label), edit);
 			} else if (f.kind == Number) {
 				QDoubleSpinBox *spin = new QDoubleSpinBox(fieldsBox);
-				spin->setRange(0.1, 5.0);
-				spin->setSingleStep(0.1);
-				spin->setValue(p.values[key].toDouble(1.0));
+				const bool seconds = key == "every";
+				spin->setRange(seconds ? 2.0 : 0.1, seconds ? 60.0 : 5.0);
+				spin->setSingleStep(seconds ? 1.0 : 0.1);
+				spin->setDecimals(seconds ? 0 : 1);
+				spin->setValue(p.values[key].toDouble(seconds ? 5.0 : 1.0));
 				connect(spin, &QDoubleSpinBox::valueChanged, this,
 					[this, key, idx = current](double v) { pieces[idx].values[key] = v; });
 				fields->addRow(QString::fromUtf8(f.label), spin);

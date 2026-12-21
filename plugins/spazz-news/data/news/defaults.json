@@ -69,14 +69,16 @@
 			"x": 1340,
 			"y": 560,
 			"s": 1,
-			"text": "\"I don't know.\" — An Expert"
+			"text": "\"I don't know.\" — An Expert",
+			"every": 8
 		},
 		"reactions": {
 			"on": true,
 			"x": 1420,
 			"y": 190,
 			"s": 1,
-			"label": "VIEWER REACTIONS"
+			"label": "VIEWER REACTIONS",
+			"every": 5
 		}
 	}
 }
