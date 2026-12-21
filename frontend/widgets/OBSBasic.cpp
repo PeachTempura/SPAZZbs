@@ -36,6 +36,7 @@
 #include <utility/SpazzUpdater.hpp>
 #include <dialogs/SpazzStingerStudio.hpp>
 #include <dialogs/SpazzSponsorCenter.hpp>
+#include <dialogs/SpazzNewsEditor.hpp>
 #include <docks/SpazzChatDock.hpp>
 #include <utility/SpazzMultistream.hpp>
 #include <utility/SpazzSponsorSwitch.hpp>
@@ -1216,6 +1217,8 @@ void OBSBasic::OBSInit()
 		connect(sponsors, &QAction::triggered, this, [this]() { SpazzSponsorCenter::Open(this); });
 		/* a spot's Properties window has "Edit sponsors in SPONSORCENTER" */
 		SpazzSponsorCenter::RegisterOpenProc(this);
+		/* a SpazzNews source's Properties window opens the SpazzNews editor */
+		SpazzNewsEditor::RegisterOpenProc(this);
 	}
 
 	/* SPAZZbs: Help > Update SPAZZbs..., plus a quiet check on launch */

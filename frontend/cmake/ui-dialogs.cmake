@@ -45,6 +45,8 @@ target_sources(
     dialogs/OBSWhatsNew.hpp
     dialogs/SpazzLiveControls.cpp
     dialogs/SpazzLiveControls.hpp
+    dialogs/SpazzNewsEditor.cpp
+    dialogs/SpazzNewsEditor.hpp
     dialogs/SpazzStingerStudio.cpp
     dialogs/SpazzStingerStudio.hpp
     dialogs/SpazzSponsorCenter.cpp

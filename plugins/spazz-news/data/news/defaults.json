@@ -1,0 +1,82 @@
+{
+	"theme": "classic",
+	"el": {
+		"bug": {
+			"on": true,
+			"x": 40,
+			"y": 30,
+			"s": 1,
+			"name": "SPAZZ NEWS",
+			"tag": "WE REPORT, YOU PANIC"
+		},
+		"live": {
+			"on": true,
+			"x": 1580,
+			"y": 34,
+			"s": 1,
+			"zone": "ET"
+		},
+		"breaking": {
+			"on": true,
+			"x": 60,
+			"y": 850,
+			"s": 1,
+			"label": "BREAKING NEWS",
+			"text": "LOCAL STREAMER STILL LIVE, SOURCES CONFIRM"
+		},
+		"developing": {
+			"on": true,
+			"x": 60,
+			"y": 776,
+			"s": 1,
+			"text": "DEVELOPING STORY"
+		},
+		"lower": {
+			"on": false,
+			"x": 60,
+			"y": 610,
+			"s": 1,
+			"name": "ANCHOR NAME",
+			"title": "Senior Correspondent, Probably"
+		},
+		"ticker": {
+			"on": true,
+			"x": 0,
+			"y": 1016,
+			"s": 1,
+			"label": "SPAZZ NEWS",
+			"speed": 1,
+			"items": "SCIENTISTS CONFIRM: SNACKS ARE GOOD\nMAN YELLS AT CLOUD, CLOUD UNBOTHERED\nLOCAL CAT KNOCKS THING OFF TABLE, EXPERTS BAFFLED\nCHAT REPORTEDLY \"COOKING\"\nWEATHER: IT IS OUTSIDE\nMORE AT 11"
+		},
+		"markets": {
+			"on": false,
+			"x": 60,
+			"y": 200,
+			"s": 1,
+			"items": "VIBES ▲ 4.20%\nCOPIUM ▼ 13.37%\nSNACK INDEX ▲ 69.00\nSLEEP SCHEDULE ▼ 99.9%"
+		},
+		"weather": {
+			"on": false,
+			"x": 1560,
+			"y": 780,
+			"s": 1,
+			"temp": "72°",
+			"icon": "⛅",
+			"text": "IT IS, IN FACT, WEATHER"
+		},
+		"expert": {
+			"on": false,
+			"x": 1340,
+			"y": 560,
+			"s": 1,
+			"text": "\"I don't know.\" — An Expert"
+		},
+		"reactions": {
+			"on": true,
+			"x": 1420,
+			"y": 190,
+			"s": 1,
+			"label": "VIEWER REACTIONS"
+		}
+	}
+}

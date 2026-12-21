@@ -1,0 +1,280 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SpazzNews</title>
+<style>
+@font-face { font-family: Anton; src: url(fonts/Anton-Regular.ttf); }
+@font-face { font-family: FiraBlack; src: url(fonts/FiraSans-Black.ttf); }
+@font-face { font-family: FiraBold; src: url(fonts/FiraSans-Bold.ttf); }
+
+:root {
+	--hot: #d4111f;      /* the alarming colour */
+	--hot-d: #7a0610;
+	--gold: #ffc21a;
+	--deep: #081a4d;     /* the serious colour */
+	--deep-d: #030b24;
+	--ink: #030b24;      /* text on light boxes */
+	--paper: #ffffff;
+}
+body.theme-navy { --hot: #1d4ed8; --hot-d: #0b2a7a; --gold: #e6edf8; --deep: #0a1020; --deep-d: #04060d; --ink: #0a1020; }
+body.theme-neon { --hot: #ff2bd6; --hot-d: #7a0a66; --gold: #20f0ff; --deep: #12062b; --deep-d: #07021a; --ink: #07021a; }
+
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+#stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; }
+.el { position: absolute; transform-origin: 0 0; display: none; }
+.el.on { display: block; }
+.anton { font-family: Anton, Impact, sans-serif; letter-spacing: 0.5px; }
+.fira { font-family: FiraBlack, Arial Black, sans-serif; }
+
+/* network bug */
+#bug { width: 560px; height: 130px; }
+#bug .globe { position: absolute; left: 0; top: 8px; width: 112px; height: 112px; border-radius: 50%;
+	background: radial-gradient(circle at 35% 30%, #3e7bff, var(--deep) 70%); overflow: hidden;
+	box-shadow: 0 0 0 5px var(--gold), 0 8px 18px rgba(0,0,0,0.45); }
+#bug .globe i { position: absolute; inset: 0; border-radius: 50%; border: 3px solid rgba(160,200,255,0.55);
+	animation: spin 4s linear infinite; }
+#bug .globe i:nth-child(2) { animation-delay: -1s; }
+#bug .globe i:nth-child(3) { animation-delay: -2s; }
+#bug .globe i:nth-child(4) { animation-delay: -3s; }
+#bug .globe b { position: absolute; left: 0; right: 0; height: 3px; background: rgba(160,200,255,0.55); }
+@keyframes spin { from { transform: scaleX(1); } 50% { transform: scaleX(0.05); } to { transform: scaleX(1); } }
+#bug .name { position: absolute; left: 132px; top: 4px; font-size: 76px; line-height: 1; color: var(--paper);
+	text-shadow: 0 4px 0 var(--hot), 0 8px 16px rgba(0,0,0,0.5); white-space: nowrap; }
+#bug .tag { position: absolute; left: 136px; top: 90px; font-size: 24px; color: var(--deep-d); background: var(--gold);
+	padding: 2px 10px; white-space: nowrap; }
+
+/* LIVE + clock */
+#live { width: 300px; height: 100px; }
+#live .badge { position: absolute; left: 0; top: 0; height: 56px; padding: 0 18px 0 46px; background: var(--hot);
+	color: #fff; font-size: 44px; line-height: 58px; }
+#live .badge:before { content: ''; position: absolute; left: 16px; top: 17px; width: 22px; height: 22px; border-radius: 50%;
+	background: #fff; animation: blink 1.1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0.15; } }
+#live .clock { position: absolute; left: 0; top: 58px; height: 40px; padding: 0 14px; background: var(--deep);
+	color: var(--paper); font-size: 30px; line-height: 42px; white-space: nowrap; }
+
+/* breaking banner */
+#breaking { width: 1400px; height: 150px; }
+#breaking .label { position: absolute; left: 0; top: 0; height: 70px; padding: 0 28px; background: var(--hot);
+	color: #fff; font-size: 58px; line-height: 72px; white-space: nowrap; overflow: hidden; }
+#breaking .label:after { content: ''; position: absolute; top: 0; bottom: 0; width: 120px; left: -160px;
+	background: linear-gradient(90deg, transparent, rgba(255,255,255,0.55), transparent); animation: glint 3.2s ease-in-out infinite; }
+@keyframes glint { 0%, 55% { left: -160px; } 100% { left: 110%; } }
+#breaking .text { position: absolute; left: 0; top: 70px; right: 0; height: 80px; padding: 0 26px; background: var(--paper);
+	color: var(--ink); font-size: 50px; line-height: 82px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+	border-left: 14px solid var(--hot); box-sizing: border-box; }
+
+/* developing */
+#developing { width: 440px; height: 64px; }
+#developing .box { height: 64px; padding: 0 20px; background: var(--gold); color: var(--ink); font-size: 44px; line-height: 66px;
+	display: inline-block; white-space: nowrap; animation: urgent 1.4s ease-in-out infinite; }
+@keyframes urgent { 0%, 100% { filter: none; } 50% { filter: brightness(1.25) saturate(1.3); } }
+
+/* lower third */
+#lower { width: 900px; height: 150px; }
+#lower .name { position: absolute; left: 0; top: 0; height: 86px; padding: 0 30px; background: var(--deep);
+	color: var(--paper); font-size: 66px; line-height: 88px; white-space: nowrap; border-left: 14px solid var(--gold); }
+#lower .title { position: absolute; left: 0; top: 86px; height: 56px; padding: 0 30px; background: var(--paper);
+	color: var(--ink); font-size: 34px; line-height: 58px; white-space: nowrap; border-left: 14px solid var(--hot); }
+
+/* ticker */
+#ticker { width: 1920px; height: 64px; background: var(--deep-d); overflow: hidden; }
+#ticker .label { position: absolute; left: 0; top: 0; bottom: 0; padding: 0 22px; background: var(--hot); color: #fff;
+	font-size: 40px; line-height: 66px; z-index: 2; white-space: nowrap; }
+#ticker .crawl { position: absolute; top: 0; height: 64px; white-space: nowrap; color: var(--paper); font-size: 36px;
+	line-height: 66px; will-change: transform; }
+#ticker .crawl span.sep { color: var(--gold); padding: 0 26px; }
+
+/* markets */
+#markets { width: 360px; height: 250px; background: var(--deep); border-top: 8px solid var(--gold); box-sizing: border-box; }
+#markets .head { height: 46px; padding: 0 16px; color: var(--gold); font-size: 32px; line-height: 50px; }
+#markets .row { font-family: FiraBold, Arial, sans-serif; height: 46px; padding: 0 16px; display: flex; justify-content: space-between; color: var(--paper);
+	font-size: 26px; line-height: 46px; border-top: 1px solid rgba(255,255,255,0.12); }
+#markets .up { color: #35e07a; } #markets .down { color: #ff4d5e; }
+
+/* weather */
+#weather { width: 320px; height: 170px; background: linear-gradient(160deg, #2b6fe0, var(--deep)); }
+#weather .temp { position: absolute; left: 18px; top: 4px; font-size: 96px; color: #fff; line-height: 1.1; }
+#weather .icon { position: absolute; right: 18px; top: 18px; font-size: 64px; }
+#weather .text { position: absolute; left: 0; right: 0; bottom: 0; height: 46px; padding: 0 16px; background: var(--paper);
+	color: var(--ink); font-size: 28px; line-height: 48px; white-space: nowrap; overflow: hidden; }
+
+/* expert */
+#expert { width: 540px; height: 170px; background: var(--paper); border-left: 14px solid var(--hot); box-sizing: border-box; }
+#expert .head { height: 44px; padding: 0 18px; background: var(--deep); color: var(--gold); font-size: 30px; line-height: 46px; }
+#expert .text { padding: 12px 20px; color: var(--ink); font-size: 32px; line-height: 1.2; }
+
+/* viewer reactions */
+#reactions { width: 460px; height: 320px; background: rgba(3, 11, 36, 0.82); border-top: 8px solid var(--hot); box-sizing: border-box; overflow: hidden; }
+#reactions .head { height: 50px; padding: 0 16px; color: #fff; background: var(--hot); font-size: 32px; line-height: 52px; }
+#reactions .list { position: absolute; left: 0; right: 0; top: 50px; bottom: 0; padding: 6px 14px; overflow: hidden; }
+#reactions .msg { color: #fff; font-size: 24px; line-height: 1.25; margin: 8px 0; animation: pop 0.4s ease-out; }
+#reactions .msg b { color: var(--gold); }
+#reactions .msg i { color: rgba(255,255,255,0.6); font-style: normal; font-size: 18px; }
+@keyframes pop { from { transform: translateX(-30px); opacity: 0; } }
+</style>
+</head>
+<body>
+<div id="stage">
+	<div class="el" id="bug"><div class="globe"><i></i><i></i><i></i><i></i><b style="top:38%"></b><b style="top:62%"></b></div>
+		<div class="name anton"></div><div class="tag fira"></div></div>
+	<div class="el" id="live"><div class="badge anton">LIVE</div><div class="clock fira"></div></div>
+	<div class="el" id="breaking"><div class="label anton"></div><div class="text fira"></div></div>
+	<div class="el" id="developing"><div class="box anton"></div></div>
+	<div class="el" id="lower"><div class="name anton"></div><div class="title fira"></div></div>
+	<div class="el" id="ticker"><div class="label anton"></div><div class="crawl fira"></div></div>
+	<div class="el" id="markets"><div class="head anton">MARKETS</div><div class="rows"></div></div>
+	<div class="el" id="weather"><div class="temp anton"></div><div class="icon"></div><div class="text fira"></div></div>
+	<div class="el" id="expert"><div class="head anton">EXPERTS SAY</div><div class="text fira"></div></div>
+	<div class="el" id="reactions"><div class="head anton"></div><div class="list fira"></div></div>
+</div>
+<script>
+/* Everything is laid out in a 1920x1080 design space and the whole stage
+ * is scaled to the source's size. The layout comes from the SpazzNews
+ * editor: first in the address (#...), then live through the
+ * "spazznews_config" event; chat arrives as "spazznews_chat". */
+/* the default layout lives in defaults.json, which the editor reads too */
+let DEFAULTS = { theme: 'classic', el: {} };
+
+let cfg = JSON.parse(JSON.stringify(DEFAULTS));
+const $ = (sel, root) => (root || document).querySelector(sel);
+
+function merge(into, from) {
+	if (!from || typeof from !== 'object') return;
+	for (const k of Object.keys(from)) {
+		if (from[k] && typeof from[k] === 'object' && !Array.isArray(from[k]) && into[k] && typeof into[k] === 'object')
+			merge(into[k], from[k]);
+		else into[k] = from[k];
+	}
+}
+
+function lines(s) { return String(s || '').split('\n').map(x => x.trim()).filter(Boolean); }
+
+function fit() {
+	const s = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
+	$('#stage').style.transform = `scale(${s})`;
+}
+
+let crawlW = 0, crawlX = 0;
+function apply() {
+	document.body.className = 'theme-' + (cfg.theme || 'classic');
+	for (const [id, e] of Object.entries(cfg.el)) {
+		const n = document.getElementById(id);
+		if (!n) continue;
+		n.classList.toggle('on', !!e.on);
+		n.style.left = (+e.x || 0) + 'px';
+		n.style.top = (+e.y || 0) + 'px';
+		n.style.transform = `scale(${Math.max(0.2, +e.s || 1)})`;
+	}
+	const E = cfg.el;
+	if (!E.bug) return;
+	$('#bug .name').textContent = E.bug.name;
+	$('#bug .tag').textContent = E.bug.tag;
+	$('#bug .tag').style.display = E.bug.tag ? '' : 'none';
+	$('#breaking .label').textContent = E.breaking.label;
+	$('#breaking .text').textContent = E.breaking.text;
+	$('#developing .box').textContent = E.developing.text;
+	$('#lower .name').textContent = E.lower.name;
+	$('#lower .title').textContent = E.lower.title;
+	$('#ticker .label').textContent = E.ticker.label;
+	$('#weather .temp').textContent = E.weather.temp;
+	$('#weather .icon').textContent = E.weather.icon || '⛅';
+	$('#weather .text').textContent = E.weather.text;
+	$('#expert .text').textContent = E.expert.text;
+	$('#reactions .head').textContent = E.reactions.label;
+
+	/* ticker: the items twice over, so the crawl loops without a gap */
+	const crawl = $('#ticker .crawl');
+	crawl.innerHTML = '';
+	const items = lines(E.ticker.items);
+	for (let r = 0; r < 2; r++)
+		for (const it of items) {
+			const sep = document.createElement('span'); sep.className = 'sep'; sep.textContent = '◆';
+			const tx = document.createElement('span'); tx.textContent = it;
+			crawl.append(sep, tx);
+		}
+	requestAnimationFrame(() => { crawlW = crawl.scrollWidth / 2; });
+
+	/* markets */
+	const rows = $('#markets .rows');
+	rows.innerHTML = '';
+	for (const it of lines(E.markets.items).slice(0, 4)) {
+		const m = it.match(/^(.*?)\s*([▲▼])\s*(.*)$/);
+		const row = document.createElement('div'); row.className = 'row';
+		const a = document.createElement('span'); a.textContent = m ? m[1] : it;
+		const b = document.createElement('span');
+		if (m) { b.className = m[2] === '▲' ? 'up' : 'down'; b.textContent = m[2] + ' ' + m[3]; b.dataset.base = m[3]; }
+		row.append(a, b); rows.append(row);
+	}
+	clock();
+}
+
+/* the clock, in the viewer's... well, the streamer's time */
+function clock() {
+	const d = new Date();
+	let h = d.getHours(), m = d.getMinutes();
+	const ap = h >= 12 ? 'PM' : 'AM';
+	h = h % 12 || 12;
+	$('#live .clock').textContent = `${h}:${String(m).padStart(2, '0')} ${ap} ${cfg.el.live.zone || ''}`.trim();
+}
+setInterval(clock, 5000);
+
+/* the markets wobble around, as markets do */
+setInterval(() => {
+	for (const b of document.querySelectorAll('#markets .row span:last-child')) {
+		const base = parseFloat(b.dataset.base);
+		if (isNaN(base)) continue;
+		const v = base * (1 + (Math.random() - 0.5) * 0.06);
+		const up = Math.random() > 0.4 ? b.className === 'up' : b.className !== 'up';
+		b.className = up ? 'up' : 'down';
+		b.textContent = (up ? '▲ ' : '▼ ') + v.toFixed(2) + (b.dataset.base.includes('%') ? '%' : '');
+	}
+}, 2500);
+
+let last = performance.now();
+function frame(now) {
+	const dt = Math.min(0.1, (now - last) / 1000); last = now;
+	const crawl = $('#ticker .crawl');
+	const labelW = $('#ticker .label').offsetWidth;
+	if (crawlW > 0) {
+		crawlX -= dt * 140 * (+cfg.el.ticker.speed || 1);
+		if (crawlX <= -crawlW) crawlX += crawlW;
+		crawl.style.transform = `translateX(${labelW + crawlX}px)`;
+	}
+	requestAnimationFrame(frame);
+}
+
+/* viewer reactions from chat */
+function addReaction(user, text) {
+	const list = $('#reactions .list');
+	const m = document.createElement('div'); m.className = 'msg';
+	const b = document.createElement('b'); b.textContent = (user || 'a viewer') + ': ';
+	const t = document.createElement('span'); t.textContent = '"' + String(text || '').slice(0, 140) + '"';
+	m.append(b, t);
+	list.prepend(m);
+	while (list.children.length > 6) list.lastChild.remove();
+}
+function placeholder() {
+	addReaction('Eyewitness', 'I saw the whole thing.');
+	addReaction('Local Man', 'Unbelievable. Anyway.');
+}
+
+window.addEventListener('spazznews_config', e => { if (e.detail) { cfg = JSON.parse(JSON.stringify(DEFAULTS)); merge(cfg, e.detail); apply(); } });
+window.addEventListener('spazznews_chat', e => { const d = e.detail || {}; addReaction(d.user, d.text); });
+window.addEventListener('resize', fit);
+
+let fromAddress = {};
+try {
+	if (location.hash.length > 1) fromAddress = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+} catch (err) { console.log('[spazznews] bad config in the address', err); }
+
+fetch('defaults.json').then(r => r.json()).catch(() => DEFAULTS).then(d => {
+	DEFAULTS = d;
+	cfg = JSON.parse(JSON.stringify(DEFAULTS));
+	merge(cfg, fromAddress);
+	return document.fonts.ready;
+}).then(() => { fit(); apply(); placeholder(); requestAnimationFrame(frame); document.title = 'ready'; });
+</script>
+</body>
+</html>

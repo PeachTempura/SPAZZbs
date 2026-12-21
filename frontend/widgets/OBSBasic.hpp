@@ -318,6 +318,9 @@ public:
 	void UpdateTitleBar();
 
 	static OBSBasic *Get();
+	/* SPAZZbs: adds (or picks) the "SPAZZ News Stinger" transition, which
+	 * plays the stinger video bundled with SpazzNews */
+	bool AddSpazzNewsStinger();
 
 	void SetDisplayAffinity(QWindow *window);
 

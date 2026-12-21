@@ -507,6 +507,50 @@ void OBSBasic::SpazzAddStingerPreset(const QString &preset)
 	}
 }
 
+bool OBSBasic::AddSpazzNewsStinger()
+{
+	static const char *kName = "SPAZZ News Stinger";
+	OBSSource existing = FindTransition(kName);
+	if (existing) {
+		UpdateCurrentTransition(obs_source_get_uuid(existing), true);
+		return true;
+	}
+
+	obs_module_t *mod = obs_get_module("spazz-news");
+	char *path = mod ? obs_find_module_file(mod, "stinger/SPAZZ-News-Stinger.webm") : nullptr;
+	if (!path) {
+		blog(LOG_WARNING, "[spazznews] the stinger video is missing");
+		return false;
+	}
+
+	OBSDataAutoRelease settings = obs_data_create();
+	obs_data_set_string(settings, "path", path);
+	obs_data_set_int(settings, "tp_type", 0); /* time */
+	obs_data_set_int(settings, "transition_point", 1000);
+	obs_data_set_bool(settings, "preload", true);
+	bfree(path);
+
+	obs_source_t *source = obs_source_create_private("obs_stinger_transition", kName, settings);
+	if (!source) {
+		return false;
+	}
+	InitTransition(source);
+
+	const std::string uuid = obs_source_get_uuid(source);
+	transitions.insert({uuid, source});
+	transitionNameToUuids.insert({kName, uuid});
+	transitionUuids.push_back(uuid);
+	emit TransitionAdded(QString::fromUtf8(kName), QString::fromStdString(uuid));
+	UpdateCurrentTransition(uuid, true);
+	obs_source_release(source);
+
+	OnEvent(OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED);
+	ClearQuickTransitionWidgets();
+	RefreshQuickTransitions();
+	SaveProject();
+	return true;
+}
+
 void OBSBasic::AddTransition(const char *id)
 {
 	std::string name;
