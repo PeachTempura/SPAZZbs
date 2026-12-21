@@ -462,7 +462,12 @@ SpazzChatView::SpazzChatView(QWidget *parent) : QWidget(parent)
 		QToolButton *chip = new QToolButton(this);
 		chip->setAutoRaise(true);
 		chip->setCheckable(i != X);
-		chip->setChecked(true);
+		/* remembers which platforms you had showing */
+		const std::string showKey = "Show" + std::to_string(i);
+		config_set_default_bool(Cfg(), kSection, showKey.c_str(), true);
+		const bool showIt = i == X || config_get_bool(Cfg(), kSection, showKey.c_str());
+		chip->setChecked(showIt);
+		shown[size_t(i)] = showIt;
 		chip->setIconSize(QSize(18, 18));
 		chip->setContextMenuPolicy(Qt::CustomContextMenu);
 		chips[size_t(i)] = chip;
@@ -472,6 +477,8 @@ SpazzChatView::SpazzChatView(QWidget *parent) : QWidget(parent)
 		} else {
 			connect(chip, &QToolButton::toggled, this, [this, i](bool on) {
 				shown[size_t(i)] = on;
+				config_set_bool(Cfg(), kSection, ("Show" + std::to_string(i)).c_str(), on);
+				config_save_safe(Cfg(), "tmp", nullptr);
 				ApplyFilter();
 			});
 		}

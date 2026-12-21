@@ -37,6 +37,7 @@
 #include <dialogs/SpazzStingerStudio.hpp>
 #include <dialogs/SpazzSponsorCenter.hpp>
 #include <dialogs/SpazzNewsEditor.hpp>
+#include <docks/SpazzTransitionExtras.hpp>
 #include <docks/SpazzChatDock.hpp>
 #include <utility/SpazzMultistream.hpp>
 #include <utility/SpazzSponsorSwitch.hpp>
@@ -1146,6 +1147,10 @@ void OBSBasic::OBSInit()
 
 	/* SPAZZbs: the music player and its dock. Created after the scene
 	 * collection is loaded and before docks are restored. */
+	/* SPAZZbs: "More transition settings" and each scene's own transition,
+	 * at the bottom of the Scene Transitions dock */
+	ui->verticalLayout_8->addWidget(new SpazzTransitionExtras(ui->transitionsFrame));
+
 	spazzMusic = new SpazzMusicPlayer(this);
 	spazzMusicDock = new SpazzMusicDock(spazzMusic, this);
 	AddDockWidget(spazzMusicDock, Qt::BottomDockWidgetArea);
