@@ -235,6 +235,11 @@ jobs:
             'powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\spazzbs-update.ps1" -AppDir "%~dp0." -Shortcut'
           )
 
+          # Every DLL it needs has to be in there, or it won't start
+          python -m pip install --quiet pefile
+          python "${{ github.workspace }}/.github/spazzbs/check-imports.py" "$Stage" "$env:SystemRoot/System32"
+          if ( $LASTEXITCODE -ne 0 ) { throw "The package is missing DLLs" }
+
           # Zip with 7-Zip using plain Deflate so Windows' built-in zip
           # support opens it (no bogus password prompt).
           $Out = "${{ github.workspace }}/spazzbs_out"

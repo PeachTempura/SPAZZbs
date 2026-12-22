@@ -10,6 +10,10 @@ set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "${_spazz_defs}")
 
 block(SCOPE_FOR VARIABLES)
   set(CMAKE_COMPILE_WARNING_AS_ERROR OFF)
+  # whisper.cpp asks for CMake 3.5 behaviour, where option() throws away a
+  # plain variable, so without this policy it ignores BUILD_SHARED_LIBS and
+  # makes a whisper.dll that never gets packaged.
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
   set(BUILD_SHARED_LIBS OFF)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -37,3 +41,13 @@ block(SCOPE_FOR VARIABLES)
   )
   FetchContent_MakeAvailable(spazz_whisper)
 endblock()
+
+# It has to end up inside SPAZZbs.exe
+foreach(_spazz_lib IN ITEMS whisper ggml ggml-base ggml-cpu)
+  if(TARGET ${_spazz_lib})
+    get_target_property(_spazz_type ${_spazz_lib} TYPE)
+    if(NOT _spazz_type STREQUAL "STATIC_LIBRARY")
+      message(FATAL_ERROR "${_spazz_lib} must be a static library, but it is ${_spazz_type}")
+    endif()
+  endif()
+endforeach()
