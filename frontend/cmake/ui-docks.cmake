@@ -11,4 +11,6 @@ target_sources(
     docks/SpazzTransitionExtras.hpp
     docks/SpazzVoiceDock.cpp
     docks/SpazzVoiceDock.hpp
+    docks/SpazzVoiceCmdDock.cpp
+    docks/SpazzVoiceCmdDock.hpp
 )

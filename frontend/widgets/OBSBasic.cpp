@@ -39,6 +39,7 @@
 #include <dialogs/SpazzNewsEditor.hpp>
 #include <docks/SpazzTransitionExtras.hpp>
 #include <docks/SpazzVoiceDock.hpp>
+#include <docks/SpazzVoiceCmdDock.hpp>
 #include <docks/SpazzChatDock.hpp>
 #include <utility/SpazzMultistream.hpp>
 #include <utility/SpazzSponsorSwitch.hpp>
@@ -1159,6 +1160,10 @@ void OBSBasic::OBSInit()
 	/* Audio Overlays: voice styles on the mic, next to the transitions */
 	spazzVoiceDock = new SpazzVoiceDock(this);
 	AddDockWidget(spazzVoiceDock, Qt::BottomDockWidgetArea);
+
+	/* Voice Commands: say a phrase, SPAZZbs does a thing */
+	spazzVoiceCmdDock = new SpazzVoiceCmdDock(this);
+	AddDockWidget(spazzVoiceCmdDock, Qt::BottomDockWidgetArea);
 
 	/* SPONSORCENTER, as its own tab next to Main / Misc / Music */
 	spazzSponsorDock = SpazzSponsorCenter::CreateDock(this);

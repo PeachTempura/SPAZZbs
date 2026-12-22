@@ -56,6 +56,10 @@ include(cmake/feature-browserpanels.cmake)
 include(cmake/ui-qt.cmake)
 include(cmake/ui-settings.cmake)
 include(cmake/ui-utility.cmake)
+
+# SPAZZbs voice commands: speech recognition
+add_subdirectory(spazz-whisper)
+target_link_libraries(obs-studio PRIVATE whisper)
 include(cmake/ui-widgets.cmake)
 include(cmake/ui-wizards.cmake)
 

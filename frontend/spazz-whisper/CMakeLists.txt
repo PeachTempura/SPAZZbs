@@ -1,0 +1,39 @@
+# SPAZZbs voice commands: whisper.cpp (speech to text, runs on this PC).
+# Built here, in its own directory, so OBS's own build settings (UNICODE,
+# warnings as errors) don't get applied to someone else's code.
+
+include(FetchContent)
+
+get_property(_spazz_defs DIRECTORY PROPERTY COMPILE_DEFINITIONS)
+list(REMOVE_ITEM _spazz_defs UNICODE _UNICODE)
+set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "${_spazz_defs}")
+
+block(SCOPE_FOR VARIABLES)
+  set(CMAKE_COMPILE_WARNING_AS_ERROR OFF)
+  set(BUILD_SHARED_LIBS OFF)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+  set(WHISPER_CURL OFF CACHE BOOL "" FORCE)
+  set(WHISPER_SDL2 OFF CACHE BOOL "" FORCE)
+  set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+  set(GGML_AVX ON CACHE BOOL "" FORCE)
+  set(GGML_AVX2 ON CACHE BOOL "" FORCE)
+  set(GGML_FMA ON CACHE BOOL "" FORCE)
+  set(GGML_F16C ON CACHE BOOL "" FORCE)
+  set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+  set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+  set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
+  set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+
+  FetchContent_Declare(
+    spazz_whisper
+    GIT_REPOSITORY https://github.com/ggml-org/whisper.cpp.git
+    GIT_TAG v1.9.6
+    GIT_SHALLOW TRUE
+    EXCLUDE_FROM_ALL
+  )
+  FetchContent_MakeAvailable(spazz_whisper)
+endblock()

@@ -306,6 +306,9 @@ void OBSBasic::SetupSpazzTabs()
 	if (!config_get_bool(App()->GetUserConfig(), "SPAZZbs", "VoiceDockPlaced")) {
 		PlaceSpazzVoiceDock();
 	}
+	if (!config_get_bool(App()->GetUserConfig(), "SPAZZbs", "VoiceCmdDockPlaced")) {
+		PlaceInMiscTab(spazzVoiceCmdDock, "VoiceCmdDockPlaced");
+	}
 
 	/* the chat viewer, if it was made before the tabs were set up */
 	PlaceSpazzChatDock();
@@ -329,18 +332,24 @@ void OBSBasic::PlaceSpazzSponsorDock()
 
 void OBSBasic::PlaceSpazzVoiceDock()
 {
-	if (!spazzTabs || !spazzVoiceDock) {
+	PlaceInMiscTab(spazzVoiceDock, "VoiceDockPlaced");
+}
+
+/* the tab the transitions dock lives in (her Misc tab) */
+void OBSBasic::PlaceInMiscTab(QDockWidget *dock, const char *placedKey)
+{
+	if (!spazzTabs || !dock) {
 		return;
 	}
 
 	SpazzDockTabPage *page = spazzTabs->PageForDock(ui->transitionsDock);
 	if (page) {
-		spazzTabs->MoveDockToPage(spazzVoiceDock, page);
+		spazzTabs->MoveDockToPage(dock, page);
 	} else {
-		spazzTabs->PlaceInTab(spazzVoiceDock, "Misc");
+		spazzTabs->PlaceInTab(dock, "Misc");
 	}
-	spazzVoiceDock->setVisible(true);
-	config_set_bool(App()->GetUserConfig(), "SPAZZbs", "VoiceDockPlaced", true);
+	dock->setVisible(true);
+	config_set_bool(App()->GetUserConfig(), "SPAZZbs", placedKey, true);
 }
 
 void OBSBasic::PlaceSpazzChatDock(QDockWidget *dock)

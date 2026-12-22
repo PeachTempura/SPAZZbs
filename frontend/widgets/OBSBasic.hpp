@@ -481,6 +481,8 @@ private:
 	void PlaceSpazzSponsorDock();
 	QPointer<OBSDock> spazzVoiceDock;
 	void PlaceSpazzVoiceDock();
+	QPointer<OBSDock> spazzVoiceCmdDock;
+	void PlaceInMiscTab(QDockWidget *dock, const char *placedKey);
 
 	/* SPAZZbs: copy scene collections, profiles and browser docks over
 	 * from a regular OBS Studio install */

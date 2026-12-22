@@ -7,6 +7,8 @@ target_sources(
     utility/SpazzChatNet.hpp
     utility/SpazzChatParse.cpp
     utility/SpazzChatParse.hpp
+    utility/SpazzListenCore.cpp
+    utility/SpazzListenCore.hpp
     utility/SpazzMultistream.cpp
     utility/SpazzSponsorSwitch.cpp
     utility/SpazzSponsorSwitch.hpp
