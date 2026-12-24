@@ -41,6 +41,8 @@ jobs:
           ./fxparse plugins/spazz-motion/data/spazz-motion.effect hlsl/motion 2> >(report)
           mkdir -p hlsl/snow
           ./fxparse plugins/spazz-snow/data/spazz-snow.effect hlsl/snow 2> >(report)
+          mkdir -p hlsl/glitter
+          ./fxparse plugins/spazz-glitter/data/spazz-glitter.effect hlsl/glitter 2> >(report)
           ./fxparse libobs/data/default.effect hlsl/control 2> >(report)
 
       - name: Upload HLSL 📡

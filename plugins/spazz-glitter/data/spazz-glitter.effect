@@ -1,0 +1,196 @@
+/* SPAZZ Glitter: any picture as a wall of tiny glowing LEDs.
+ *
+ * Grid: one output pixel per LED. Averages the picture under each LED,
+ *       boosts edges, colours it, and does the twinkling.
+ * Draw: draws the LEDs from that little picture, with a soft glow.
+ * Colours are plain sRGB values, premultiplied by alpha. */
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform float2 size;     /* output size in pixels */
+uniform float pitch;     /* pixels from one LED to the next */
+uniform float2 grid_tex; /* size of the LED picture */
+uniform float2 uv_scale; /* fits the picture to the output */
+uniform float2 uv_off;
+
+uniform float t;
+uniform float gain;
+uniform float contrast;
+uniform float edges;
+uniform float tint;
+uniform float3 c_dark;
+uniform float3 c_mid;
+uniform float3 c_hot;
+uniform float twinkle;
+uniform float shimmer;
+uniform float sparks;
+uniform float sway;
+
+uniform float dot_size;
+uniform float shape;
+uniform float grow;
+uniform float glow;
+uniform float unlit;
+uniform float bg;
+
+sampler_state lin_clamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pt_clamp {
+	Filter   = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData o;
+	o.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	o.uv = v_in.uv;
+	return o;
+}
+
+float hash12(float2 p)
+{
+	float3 q = frac(float3(p.x, p.y, p.x) * 0.1031);
+	q += dot(q, float3(q.y, q.z, q.x) + 33.33);
+	return frac((q.x + q.y) * q.z);
+}
+
+float luma(float3 c)
+{
+	return dot(c, float3(0.30, 0.55, 0.15));
+}
+
+/* the picture at an output position (in LEDs); clear outside it */
+float4 pic(float2 cell)
+{
+	float2 uv = cell * pitch / size * uv_scale + uv_off;
+	if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	return image.SampleLevel(lin_clamp, uv, 0.0);
+}
+
+float lumaAt(float2 cell)
+{
+	return luma(pic(cell + float2(-0.22, -0.22)).rgb) * 0.5 + luma(pic(cell + float2(0.22, 0.22)).rgb) * 0.5;
+}
+
+float4 PSGrid(VertData v_in) : TARGET
+{
+	float2 id = floor(v_in.uv * grid_tex);
+	float2 c = id + float2(0.5, 0.5);
+
+	/* a slow breeze */
+	c += float2(sin(t * 0.61 + c.y * 0.045) + 0.5 * sin(t * 1.13 + c.x * 0.031),
+		    0.6 * sin(t * 0.47 + c.x * 0.038)) * sway;
+
+	float4 s = float4(0.0, 0.0, 0.0, 0.0);
+	for (int y = 0; y < 4; y++) {
+		for (int x = 0; x < 4; x++)
+			s += pic(c + (float2(float(x), float(y)) - float2(1.5, 1.5)) * 0.25);
+	}
+	s *= 0.0625;
+
+	/* how much brighter this LED is than its surroundings: lights up rims */
+	float l = luma(s.rgb);
+	float around = (lumaAt(c + float2(1.6, 0.0)) + lumaAt(c - float2(1.6, 0.0)) + lumaAt(c + float2(0.0, 1.6)) +
+			lumaAt(c - float2(0.0, 1.6))) * 0.25;
+	float v = pow(saturate(l * gain), contrast) + max(l - around, 0.0) * edges * 3.0;
+
+	float3 col;
+	if (tint > 0.5) {
+		col = lerp(c_dark, c_mid, saturate(v * 2.0));
+		col = lerp(col, c_hot, saturate(v * 2.0 - 1.0));
+		col *= saturate(v * 5.0);
+	} else {
+		col = s.rgb * (v / max(l, 0.004));
+		col = min(col, float3(1.4, 1.4, 1.4));
+	}
+
+	/* every LED flickers to its own beat */
+	float h = hash12(id + float2(3.0, 7.0));
+	float h2 = hash12(id + float2(91.0, 41.0));
+	float tw = 0.5 + 0.5 * sin(t * (1.2 + 2.6 * h2) + h * 6.2831853);
+	col *= 1.0 - twinkle * 0.8 * tw;
+
+	/* slow waves of light rolling through */
+	float w = sin(id.x * 0.055 + id.y * 0.034 - t * 0.8 + 1.8 * sin(id.y * 0.027 + t * 0.23)) +
+		  sin(id.x * -0.031 + id.y * 0.061 - t * 0.53 + 1.4 * sin(id.x * 0.022 - t * 0.19));
+	w = 0.5 + 0.25 * w;
+	col *= lerp(1.0, 0.35 + 1.35 * w, shimmer);
+
+	/* now and then one goes white-hot, where there's something to light */
+	float beat = t * 0.9 + h * 17.0;
+	float pick = hash12(id + float2((floor(beat) - 173.0 * floor(floor(beat) / 173.0)) * 1.7, 11.0));
+	float flash = sin(frac(beat) * 3.14159265);
+	float hot = step(1.0 - sparks * 0.05, pick) * flash * flash * saturate(l * gain * 6.0);
+	float3 spark = float3(1.0, 1.0, 1.0);
+	if (tint > 0.5)
+		spark = lerp(c_hot, spark, 0.6);
+	else
+		spark = lerp(saturate(s.rgb / max(max(s.r, max(s.g, s.b)), 0.004)), spark, 0.6);
+	col = lerp(col, spark, hot);
+
+	return float4(saturate(col), 1.0);
+}
+
+float4 led(float2 cell)
+{
+	return image.SampleLevel(lin_clamp, cell / grid_tex, 0.0);
+}
+
+float4 PSDraw(VertData v_in) : TARGET
+{
+	float2 cell = v_in.uv * size / pitch;
+	float2 id = floor(cell);
+	float2 p = abs(cell - id - float2(0.5, 0.5));
+	float3 on = image.SampleLevel(pt_clamp, (id + float2(0.5, 0.5)) / grid_tex, 0.0).rgb;
+	float m = max(on.r, max(on.g, on.b));
+
+	float d = max(p.x, p.y);
+	if (shape > 1.5)
+		d = (p.x + p.y) * 0.75;
+	else if (shape > 0.5)
+		d = length(p);
+	float r = 0.5 * dot_size * lerp(1.0, 0.35 + 0.65 * sqrt(m), grow);
+	float cov = saturate((r - d) * pitch + 0.5);
+
+	float3 g = led(cell).rgb * 0.24;
+	g += (led(cell + float2(1.3, 0.0)).rgb + led(cell - float2(1.3, 0.0)).rgb + led(cell + float2(0.0, 1.3)).rgb +
+	      led(cell - float2(0.0, 1.3)).rgb) * 0.11;
+	g += (led(cell + float2(2.1, 2.1)).rgb + led(cell - float2(2.1, 2.1)).rgb + led(cell + float2(2.1, -2.1)).rgb +
+	      led(cell + float2(-2.1, 2.1)).rgb) * 0.08;
+
+	float3 col = max(on, float3(unlit, unlit, unlit)) * cov + g * glow;
+	col = saturate(col);
+	float a = max(bg, max(col.r, max(col.g, col.b)));
+	return float4(col, a);
+}
+
+technique Grid
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSGrid(v_in);
+	}
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSDraw(v_in);
+	}
+}
