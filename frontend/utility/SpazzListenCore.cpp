@@ -77,6 +77,12 @@ void SpazzListenCore::SetPrompt(const std::string &p)
 	prompt = p;
 }
 
+void SpazzListenCore::SetPhrases(const std::vector<std::string> &p)
+{
+	std::lock_guard<std::mutex> lock(modelMutex);
+	phrases = p;
+}
+
 void SpazzListenCore::SetHeard(HeardFn fn)
 {
 	std::lock_guard<std::mutex> lock(modelMutex);
@@ -193,14 +199,19 @@ void SpazzListenCore::Vad(const float *pcm, size_t n)
 		const float db = 10.0f * std::log10((float)(e / kFrame) + 1e-12f);
 		level = std::clamp((db + 60.0f) / 60.0f, 0.0f, 1.0f);
 
-		/* the room's noise: drops fast, creeps up slowly */
-		if (db < noiseDb)
-			noiseDb = noiseDb * 0.9f + db * 0.1f;
-		else
-			noiseDb += 0.002f; /* about 0.1 dB a second */
-		noiseDb = std::clamp(noiseDb, -90.0f, -25.0f);
+		/* the room's noise: the quiet tenth of the last 4 seconds. Speech has
+		 * gaps, so this finds a fan or music under your voice right away. */
+		recentDb.push_back(db);
+		if (recentDb.size() > 200)
+			recentDb.pop_front();
+		if (recentDb.size() >= 10) {
+			std::vector<float> sorted(recentDb.begin(), recentDb.end());
+			auto tenth = sorted.begin() + (ptrdiff_t)(sorted.size() / 10);
+			std::nth_element(sorted.begin(), tenth, sorted.end());
+			noiseDb = std::clamp(*tenth, -90.0f, -25.0f);
+		}
 
-		const bool voice = db > noiseDb + 9.0f && db > -55.0f;
+		const bool voice = db > noiseDb + 8.0f && db > -62.0f;
 
 		if (!inUtterance) {
 			preroll.push_back(frame);
@@ -287,6 +298,65 @@ void SpazzListenCore::Worker()
 	}
 }
 
+/* A voice buzzes at a steady pitch; a fan, hiss or key click doesn't. True
+ * if at least a few tenths of a second of this sounds like that. */
+static bool HasVoice(const std::vector<float> &pcm)
+{
+	/* 4 kHz is plenty for pitch, and quick */
+	std::vector<float> d(pcm.size() / 4);
+	for (size_t i = 0; i < d.size(); i++)
+		d[i] = (pcm[i * 4] + pcm[i * 4 + 1] + pcm[i * 4 + 2] + pcm[i * 4 + 3]) * 0.25f;
+	const size_t win = 160, hop = 80; /* 40 ms, 20 ms */
+	int voiced = 0;
+	for (size_t s = 0; s + win + 57 <= d.size(); s += hop) {
+		double mean = 0.0;
+		for (size_t i = 0; i < win + 57; i++)
+			mean += d[s + i];
+		mean /= (double)(win + 57);
+		double best = 0.0;
+		for (size_t lag = 9; lag <= 57; lag++) { /* 70 to 440 Hz */
+			double xy = 0.0, xx = 1e-9, yy = 1e-9;
+			for (size_t i = 0; i < win; i++) {
+				const double x = d[s + i] - mean, y = d[s + i + lag] - mean;
+				xy += x * y;
+				xx += x * x;
+				yy += y * y;
+			}
+			best = std::max(best, xy / std::sqrt(xx * yy));
+		}
+		if (best > 0.6)
+			voiced++;
+	}
+	return voiced >= 8;
+}
+
+/* the model can get stuck saying the same thing over and over: keep one */
+static std::string Unloop(const std::string &text)
+{
+	std::vector<std::string> w;
+	std::istringstream ss(text);
+	std::string s;
+	while (ss >> s)
+		w.push_back(s);
+	for (size_t len = 1; len <= w.size() / 2; len++) {
+		for (size_t at = 0; at + 2 * len <= w.size();) {
+			bool same = true;
+			for (size_t i = 0; same && i < len; i++)
+				same = SpazzListenMatch::Normalize(w[at + i]) ==
+				       SpazzListenMatch::Normalize(w[at + len + i]);
+			/* "bye bye" is something people say; longer runs aren't */
+			if (same && len > 1)
+				w.erase(w.begin() + (ptrdiff_t)at, w.begin() + (ptrdiff_t)(at + len));
+			else
+				at++;
+		}
+	}
+	std::string out;
+	for (const std::string &x : w)
+		out += (out.empty() ? "" : " ") + x;
+	return out;
+}
+
 static bool IsNonSpeech(const std::string &norm)
 {
 	static const char *junk[] = {"",          "blank audio", "music",     "silence", "inaudible",
@@ -300,8 +370,36 @@ static bool IsNonSpeech(const std::string &norm)
 std::string SpazzListenCore::Transcribe(const std::vector<float> &pcm)
 {
 	std::lock_guard<std::mutex> lock(modelMutex);
-	if (!ctx || pcm.empty())
+	if (!ctx || pcm.empty() || !HasVoice(pcm))
 		return {};
+
+	const std::string first = Listen(pcm, prompt);
+	if (first.empty())
+		return first;
+
+	/* Names are easy to mishear ("let their outside"). If this was nearly
+	 * one of the phrases, listen again with that phrase in mind. Only done
+	 * for real, nearly right speech, so noise can't be talked into it. */
+	const std::string *close = nullptr;
+	double best = 0.65;
+	for (const std::string &p : phrases) {
+		if (SpazzListenMatch::Score(first, p) >= 0.9)
+			return first;
+		const double s = SpazzListenMatch::Near(first, p);
+		if (s > best) {
+			best = s;
+			close = &p;
+		}
+	}
+	if (!close)
+		return first;
+	const std::string second = Listen(pcm, *close);
+	return SpazzListenMatch::Score(second, *close) > SpazzListenMatch::Score(first, *close) ? second : first;
+}
+
+/* one pass of the recogniser (modelMutex held) */
+std::string SpazzListenCore::Listen(const std::vector<float> &pcm, const std::string &hint)
+{
 
 	whisper_full_params p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
 	const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
@@ -318,10 +416,12 @@ std::string SpazzListenCore::Transcribe(const std::vector<float> &pcm)
 	p.suppress_blank = true;
 	p.suppress_nst = true;
 	p.temperature_inc = 0.0f; /* no slow retries */
-	p.initial_prompt = prompt.empty() ? nullptr : prompt.c_str();
+	p.initial_prompt = hint.empty() ? nullptr : hint.c_str();
 	/* short lines don't need the full 30 s window: much faster */
-	const int ctxFrames = (int)(pcm.size() * 50 / kRate) + 64;
-	p.audio_ctx = std::min(1500, std::max(256, ctxFrames));
+	const int ctxFrames = (int)(pcm.size() * 50 / kRate) + 128;
+	p.audio_ctx = std::min(1500, std::max(512, ctxFrames));
+	/* nobody talks faster than this; stops runaway repeats */
+	p.max_tokens = 12 + (int)(pcm.size() * 7 / kRate);
 
 	if (whisper_full(ctx, p, pcm.data(), (int)pcm.size()) != 0)
 		return {};
@@ -331,11 +431,22 @@ std::string SpazzListenCore::Transcribe(const std::vector<float> &pcm)
 	for (int i = 0; i < n; i++) {
 		if (whisper_full_get_segment_no_speech_prob(ctx, i) > 0.6f)
 			continue;
+		/* skip what it isn't sure of: that's noise, not you */
+		double logp = 0.0;
+		int tokens = 0;
+		for (int k = 0; k < whisper_full_n_tokens(ctx, i); k++) {
+			if (whisper_full_get_token_id(ctx, i, k) >= whisper_token_eot(ctx))
+				continue;
+			logp += std::log(std::max(1e-6f, whisper_full_get_token_p(ctx, i, k)));
+			tokens++;
+		}
+		if (!tokens || logp / tokens < -1.0)
+			continue;
 		text += whisper_full_get_segment_text(ctx, i);
 	}
 	if (IsNonSpeech(SpazzListenMatch::Normalize(text)))
 		return {};
-	/* trim */
+	text = Unloop(text);
 	const size_t a = text.find_first_not_of(" \t\r\n");
 	const size_t b = text.find_last_not_of(" \t\r\n");
 	return a == std::string::npos ? std::string() : text.substr(a, b - a + 1);
@@ -477,7 +588,7 @@ static bool HasWord(const std::vector<std::string> &h, const std::string &kw)
 	return false;
 }
 
-double Score(const std::string &heardText, const std::string &phraseText)
+double Near(const std::string &heardText, const std::string &phraseText)
 {
 	const std::vector<std::string> h = Words(Normalize(heardText));
 	const std::vector<std::string> p = Words(Normalize(phraseText));
@@ -500,9 +611,28 @@ double Score(const std::string &heardText, const std::string &phraseText)
 			best = std::max(best, 1.0 - d / (double)std::max(hs.size(), ps.size()));
 		}
 	}
+	return best;
+}
+
+/* small words that get misheard and don't change the meaning much */
+static bool IsFiller(const std::string &w)
+{
+	static const char *filler[] = {"have", "that", "this", "with", "gonna", "gotta", "need", "going",
+				       "just", "okay", "want", "will", "really", "right", "some", "them"};
+	for (const char *f : filler)
+		if (w == f)
+			return true;
+	return false;
+}
+
+double Score(const std::string &heardText, const std::string &phraseText)
+{
+	const double best = Near(heardText, phraseText);
+	const std::vector<std::string> h = Words(Normalize(heardText));
+	const std::vector<std::string> p = Words(Normalize(phraseText));
 	/* the important words (4+ letters) all have to be there */
 	for (const std::string &w : p) {
-		if (w.size() >= 4 && !HasWord(h, w))
+		if (w.size() >= 4 && !IsFiller(w) && !HasWord(h, w))
 			return best * 0.5;
 	}
 	return best;

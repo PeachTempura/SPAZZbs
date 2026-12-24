@@ -32,6 +32,7 @@ public:
 	void UnloadModel();
 
 	void SetPrompt(const std::string &prompt); /* words to listen out for */
+	void SetPhrases(const std::vector<std::string> &phrases); /* for the second listen */
 	void SetHeard(HeardFn fn);
 
 	/* from the audio thread: mono float, any sample rate. Cheap. */
@@ -50,11 +51,13 @@ private:
 	void Resample(const float *in, size_t frames, uint32_t rate, std::vector<float> &out);
 	void Vad(const float *pcm16k, size_t n);
 	std::string Transcribe(const std::vector<float> &pcm);
+	std::string Listen(const std::vector<float> &pcm, const std::string &hint);
 
 	/* model */
 	mutable std::mutex modelMutex;
 	whisper_context *ctx = nullptr;
 	std::string prompt;
+	std::vector<std::string> phrases;
 	HeardFn heard;
 
 	/* resampler */
@@ -71,6 +74,7 @@ private:
 	std::deque<std::vector<float>> preroll;
 	std::vector<float> current;
 	float noiseDb = -60.0f;
+	std::deque<float> recentDb; /* last few seconds, to find the room's noise */
 	int speechFrames = 0, silenceFrames = 0;
 	bool inUtterance = false;
 	std::atomic<float> level{0.0f};
@@ -91,4 +95,6 @@ namespace SpazzListenMatch {
 std::string Normalize(const std::string &text);
 /* 0..1: how well `phrase` appears anywhere in `heard` */
 double Score(const std::string &heard, const std::string &phrase);
+/* the same, but without insisting on the important words */
+double Near(const std::string &heard, const std::string &phrase);
 } // namespace SpazzListenMatch

@@ -541,12 +541,25 @@ void SpazzVoiceCmdDock::UpdatePrompt()
 {
 	if (!core)
 		return;
-	/* the phrases nudge the recogniser toward your words (and names) */
-	QStringList all;
-	for (const Command &c : commands)
-		if (c.on)
-			all << c.phrases;
-	core->SetPrompt(all.join(". ").toStdString());
+	/* Hint only at names in your phrases (capitalised words past the
+	 * first). Hinting at whole phrases makes it imagine them in noise. */
+	QStringList names;
+	std::vector<std::string> phraseList;
+	for (const Command &c : commands) {
+		if (!c.on)
+			continue;
+		for (const QString &p : c.phrases) {
+			phraseList.push_back(p.toStdString());
+			const QStringList words = p.split(' ', Qt::SkipEmptyParts);
+			for (qsizetype i = 1; i < words.size(); i++) {
+				const QString &w = words[i];
+				if (w.size() > 2 && w[0].isUpper() && !w.startsWith("I'") && !names.contains(w))
+					names << w;
+			}
+		}
+	}
+	core->SetPhrases(phraseList);
+	core->SetPrompt(names.isEmpty() ? std::string() : (names.join(", ") + ".").toStdString());
 }
 
 void SpazzVoiceCmdDock::Heard(const QString &text)
@@ -825,6 +838,8 @@ void SpazzVoiceCmdDock::StartListening()
 		core->ClearAudio();
 		listening = src.Get();
 		obs_source_add_audio_capture_callback(listening, OnAudio, core.get());
+		blog(LOG_INFO, "[SPAZZ voice commands] listening to '%s', model '%s'", obs_source_get_name(listening),
+		     QT_TO_UTF8(model->currentData().toString()));
 		meterTimer->start();
 		UpdateModelState();
 	};
