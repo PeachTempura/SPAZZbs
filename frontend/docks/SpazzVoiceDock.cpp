@@ -366,7 +366,7 @@ void SpazzVoiceDock::SourceChanged()
 	OBSSource src = Mic();
 	syncing = true;
 	monitor->setEnabled(src.Get() != nullptr);
-	monitor->setChecked(src.Get() && obs_source_get_monitoring_type(src) == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+	monitor->setChecked(src.Get() && obs_source_get_monitoring_enabled(src));
 	syncing = false;
 	UpdateLook();
 }
@@ -438,16 +438,7 @@ void SpazzVoiceDock::SetMonitor(bool on)
 	if (!src) {
 		return;
 	}
-	if (on) {
-		config_set_int(Cfg(), kSection, "PrevMonitor", (int)obs_source_get_monitoring_type(src));
-		obs_source_set_monitoring_type(src, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
-	} else {
-		int prev = (int)config_get_int(Cfg(), kSection, "PrevMonitor");
-		if (prev == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT) {
-			prev = OBS_MONITORING_TYPE_NONE;
-		}
-		obs_source_set_monitoring_type(src, (obs_monitoring_type)prev);
-	}
+	obs_source_set_monitoring_enabled(src, on);
 }
 
 void SpazzVoiceDock::UpdateLook()

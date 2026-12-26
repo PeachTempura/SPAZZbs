@@ -161,6 +161,24 @@ bool mp_decode_init(mp_media_t *m, enum AVMediaType type, bool hw)
 		}
 	}
 
+	/* SPAZZbs: the AV1 software decoder that ships with OBS is a cut-down
+	 * one for live video and fails on every frame of a normal file. Use the
+	 * graphics card for AV1, whatever the "hardware decoding" box says. */
+	if (id == AV_CODEC_ID_AV1) {
+		d->codec = avcodec_find_decoder_by_name("av1");
+		if (d->codec) {
+			ret = mp_open_codec(d, true);
+			if (ret >= 0 && d->hw) {
+				blog(LOG_INFO, "MP: AV1 video, decoding on the graphics card");
+				goto opened;
+			}
+			if (ret >= 0)
+				avcodec_free_context(&d->decoder);
+			d->codec = NULL;
+			d->hw = false;
+		}
+	}
+
 	if (!d->codec)
 		d->codec = avcodec_find_decoder(id);
 
@@ -175,6 +193,7 @@ bool mp_decode_init(mp_media_t *m, enum AVMediaType type, bool hw)
 		return false;
 	}
 
+opened:
 	d->sw_frame = av_frame_alloc();
 	if (!d->sw_frame) {
 		blog(LOG_WARNING, "MP: Failed to allocate %s frame", av_get_media_type_string(type));

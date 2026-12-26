@@ -95,6 +95,8 @@ struct glitter {
 	double t;
 	uint32_t cx, cy;
 	bool busy;
+	bool due;                /* a new frame: work the LEDs out again */
+	uint32_t made_w, made_h; /* the size they were made for */
 };
 
 /* ------------------------------------------------------------------ */
@@ -176,6 +178,7 @@ static void glitter_update(void *data, obs_data_t *settings)
 	vec4_from_rgba(&g->col[2], (uint32_t)obs_data_get_int(settings, "hot"));
 	if (!g->filter)
 		update_media(g, settings);
+	g->due = true;
 }
 
 static void canvas_size(struct glitter *g)
@@ -266,6 +269,7 @@ static void glitter_tick(void *data, float seconds)
 	g->t = fmod(g->t + seconds * speed, 7200.0);
 	if (!g->filter)
 		canvas_size(g);
+	g->due = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -313,7 +317,7 @@ static bool capture(struct glitter *g, obs_source_t *src, uint32_t w, uint32_t h
 	return true;
 }
 
-static void draw(struct glitter *g, uint32_t w, uint32_t h, uint32_t pw, uint32_t ph)
+static void draw(struct glitter *g, uint32_t w, uint32_t h, uint32_t pw, uint32_t ph, bool make)
 {
 	const float pitch = g->val[0] < 1.0f ? 1.0f : g->val[0];
 	const uint32_t gw = (uint32_t)ceilf((float)w / pitch), gh = (uint32_t)ceilf((float)h / pitch);
@@ -331,17 +335,21 @@ static void draw(struct glitter *g, uint32_t w, uint32_t h, uint32_t pw, uint32_
 	}
 	vec2_set(&off, 0.5f - 0.5f * scale.x, 0.5f - 0.5f * scale.y);
 
-	gs_texrender_reset(g->grid);
-	if (!gs_texrender_begin(g->grid, gw, gh))
-		return;
-	gs_ortho(0.0f, (float)gw, 0.0f, (float)gh, -100.0f, 100.0f);
-	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-	set_params(g, gs_texrender_get_texture(g->input), &size, &grid, &scale, &off);
-	while (gs_effect_loop(g->effect, "Grid"))
-		gs_draw_sprite(gs_texrender_get_texture(g->input), 0, gw, gh);
-	gs_blend_state_pop();
-	gs_texrender_end(g->grid);
+	if (make) {
+		gs_texrender_reset(g->grid);
+		if (!gs_texrender_begin(g->grid, gw, gh))
+			return;
+		gs_ortho(0.0f, (float)gw, 0.0f, (float)gh, -100.0f, 100.0f);
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+		set_params(g, gs_texrender_get_texture(g->input), &size, &grid, &scale, &off);
+		while (gs_effect_loop(g->effect, "Grid"))
+			gs_draw_sprite(gs_texrender_get_texture(g->input), 0, gw, gh);
+		gs_blend_state_pop();
+		gs_texrender_end(g->grid);
+		g->made_w = w;
+		g->made_h = h;
+	}
 
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
@@ -384,8 +392,13 @@ static void glitter_render(void *data, gs_effect_t *unused)
 		const bool srgb = gs_framebuffer_srgb_enabled();
 		gs_enable_framebuffer_srgb(false);
 		g->busy = true;
-		if (w && h && capture(g, src, pw, ph, plain))
-			draw(g, w, h, pw, ph);
+		/* drawn again in the same frame (preview, projector): the LEDs
+		 * are the same, so only draw them */
+		const bool make = g->due || w != g->made_w || h != g->made_h;
+		if (w && h && (!make || capture(g, src, pw, ph, plain))) {
+			draw(g, w, h, pw, ph, make);
+			g->due = false;
+		}
 		g->busy = false;
 		gs_enable_framebuffer_srgb(srgb);
 		gs_set_linear_srgb(linear);

@@ -268,27 +268,21 @@ static void os_design(void)
 	os_ready = 1;
 }
 
+/* Half-band filter: apart from the middle tap, every second tap is zero, and
+ * so is every second sample going up. Only the 24 that count are worked out,
+ * two at a time (the filter is symmetric). */
+#define HB 24
 struct os2 {
-	float up[OS_TAPS];
-	float dn[OS_TAPS];
-	int ui, di;
+	float x[HB * 2], a[HB * 2], b[HB * 2]; /* each written twice, so reads never wrap */
+	int i;
 };
 
-static inline float fir(const float *hist, int pos)
+static inline float hb(const float *newest)
 {
 	float acc = 0.0f;
-	int j = pos;
-	for (int n = 0; n < OS_TAPS; n++) {
-		acc += os_h[n] * hist[j];
-		j = j == 0 ? OS_TAPS - 1 : j - 1;
-	}
+	for (int m = 0; m < HB / 2; m++)
+		acc += os_h[2 * m] * (newest[-m] + newest[m - (HB - 1)]);
 	return acc;
-}
-
-static inline void os_push(float *hist, int *pos, float x)
-{
-	*pos = *pos + 1 == OS_TAPS ? 0 : *pos + 1;
-	hist[*pos] = x;
 }
 
 /* ------------------------------------------------------------------ */
@@ -305,6 +299,8 @@ struct reverb {
 	struct dline ap[4];
 	struct dline line[FDN];
 	float len[FDN], g[FDN], damp_z[FDN], lfo[FDN], lfo_rate[FDN];
+	float mod[FDN], mod_step[FDN]; /* the wobble, worked out every 32 samples */
+	int mod_n;
 	float ap_len[4];
 	float damp_a, lowcut_z, lowcut_a;
 	float pre_len, er_len[6], er_level, out_gain;
@@ -312,8 +308,24 @@ struct reverb {
 
 /* ------------------------------------------------------------------ */
 
+/* A gain worked out every CTL samples and slid to in between: logs and
+ * powers are the slow part, and nobody hears a gain change in 0.17 ms. */
+#define CTL 8
+struct ramp {
+	float g, step;
+};
+
+static inline void ramp_to(struct ramp *r, float target)
+{
+	r->step = (target - r->g) * (1.0f / CTL);
+}
+
 struct voice {
 	float fs;
+	int ctl;
+	struct ramp r_comp, r_pre, r_level;
+	/* time constants, worked out once */
+	float k_talk_rel, k_talk_on, k_talk_off, k_fast, k_slow, k_amount, crush_q;
 	int style;
 	struct voice_style p;
 	struct voice_knobs k;
@@ -347,7 +359,7 @@ struct voice {
 	float raw_ms, pre_db;
 	float in_ms, out_ms, level_db, ms_a;
 	float warm; /* seconds of talking since the style changed */
-	float hum_w[8];
+	float hum_wave[513];
 
 	/* space */
 	struct dline dbl;
@@ -603,8 +615,10 @@ void voice_set(struct voice *v, int style, const struct voice_knobs *k)
 	bw4_lp(&v->post_lpf, p->post_lpf_hz, fs);
 	bq_peak(&v->post_pk, p->post_pk_hz, p->post_pk_db, p->post_pk_q > 0 ? p->post_pk_q : 1.0f, fs);
 
-	v->comp_att = tc(p->comp_att_ms > 0 ? p->comp_att_ms : 5.0f, fs);
-	v->comp_rel = tc(p->comp_rel_ms > 0 ? p->comp_rel_ms : 120.0f, fs);
+	/* stepped every CTL samples */
+	v->comp_att = tc(p->comp_att_ms > 0 ? p->comp_att_ms : 5.0f, fs / CTL);
+	v->comp_rel = tc(p->comp_rel_ms > 0 ? p->comp_rel_ms : 120.0f, fs / CTL);
+	v->crush_q = p->crush_bits > 0.0f ? powf(2.0f, p->crush_bits - 1.0f) : 0.0f;
 	v->comp_det = tc(8.0f, fs);
 
 	v->drive = db2lin(p->drive_db);
@@ -612,8 +626,12 @@ void voice_set(struct voice *v, int style, const struct voice_knobs *k)
 	v->drive_post = p->sat == 0 ? 1.0f : 1.0f / v->drive;
 
 	rv_setup(&v->rv, p, fs);
-	for (int n = 1; n <= 8; n++)
-		v->hum_w[n - 1] = 1.0f / powf((float)n, p->hum_buzz > 0 ? p->hum_buzz : 1.5f);
+	for (int i = 0; p->hum > 0.0f && i <= 512; i++) {
+		float h = 0.0f;
+		for (int n = 1; n <= 8; n++)
+			h += sinf(TWO_PI * (float)(i * n) / 512.0f) / powf((float)n, p->hum_buzz > 0 ? p->hum_buzz : 1.5f);
+		v->hum_wave[i] = h;
+	}
 
 	if (changed) {
 		/* a new style finds its level again quickly */
@@ -662,6 +680,13 @@ struct voice *voice_create(uint32_t sample_rate)
 	bq_hp(&v->dc, 40.0, 0.7071, fs);
 	v->rng = 0x9E3779B9u;
 	v->ms_a = tc(300.0f, fs);
+	v->k_talk_rel = tc(80.0f, fs);
+	v->k_talk_on = tc(25.0f, fs);
+	v->k_talk_off = tc(300.0f, fs);
+	v->k_fast = tc(250.0f, fs / CTL);
+	v->k_slow = tc(2000.0f, fs / CTL);
+	v->k_amount = tc(30.0f, fs);
+	v->r_comp.g = v->r_pre.g = v->r_level.g = 1.0f;
 	v->style = -1;
 	struct voice_knobs k = {1.0f, 1.0f, 1.0f, 0.0f};
 	voice_set(v, 0, &k);
@@ -707,11 +732,12 @@ static inline float saturate(int type, float x)
 	switch (type) {
 	case 1: { /* tube: asymmetric, even harmonics */
 		const float b = 0.18f;
-		return tanhf(x + b) - tanhf(b);
+		return tanhf(x + b) - 0.17808087f; /* tanh(b) */
 	}
 	case 2: { /* hard, with a rounded knee */
 		float a = fabsf(x);
-		float y = a / powf(1.0f + powf(a, 6.0f), 1.0f / 6.0f);
+		const float a2 = a * a;
+		float y = a / sqrtf(cbrtf(1.0f + a2 * a2 * a2));
 		return x < 0 ? -y : y;
 	}
 	case 3: /* tape: gentle */
@@ -726,15 +752,17 @@ static inline float grit(struct voice *v, float x)
 	if (v->p.sat == 0 || v->drive <= 1.0001f)
 		return x;
 	struct os2 *o = &v->os;
-	float y[2];
-	/* up: zero-stuffed, so each phase gets twice the gain */
-	os_push(o->up, &o->ui, 2.0f * x);
-	y[0] = fir(o->up, o->ui);
-	os_push(o->up, &o->ui, 0.0f);
-	y[1] = fir(o->up, o->ui);
-	for (int i = 0; i < 2; i++)
-		os_push(o->dn, &o->di, saturate(v->p.sat, y[i] * v->drive));
-	return fir(o->dn, o->di) * v->drive_post;
+	const int i = o->i;
+	o->i = i + 1 == HB ? 0 : i + 1;
+	/* up: one of the two new samples is just the input, a little later */
+	o->x[i] = o->x[i + HB] = 2.0f * x;
+	const float *xn = &o->x[i + HB];
+	const float mid = os_h[OS_TAPS / 2];
+	const float y0 = hb(xn), y1 = mid * xn[-(OS_TAPS / 2 / 2)];
+	o->a[i] = o->a[i + HB] = saturate(v->p.sat, y0 * v->drive);
+	o->b[i] = o->b[i + HB] = saturate(v->p.sat, y1 * v->drive);
+	/* and down again */
+	return (hb(&o->b[i + HB]) + mid * o->a[i + HB - OS_TAPS / 2 / 2]) * v->drive_post;
 }
 
 static inline float pitch_shift(struct voice *v, float x)
@@ -760,18 +788,22 @@ static inline float compress(struct voice *v, float x)
 	if (v->p.comp_ratio <= 1.0f)
 		return x;
 	v->comp_env = v->comp_det * v->comp_env + (1.0f - v->comp_det) * x * x;
-	const float lvl = 10.0f * log10f(v->comp_env + 1e-12f);
-	const float knee = 6.0f, over = lvl - v->p.comp_thr_db, slope = 1.0f / v->p.comp_ratio - 1.0f;
-	float g;
-	if (over <= -knee * 0.5f)
-		g = 0.0f;
-	else if (over < knee * 0.5f)
-		g = slope * (over + knee * 0.5f) * (over + knee * 0.5f) / (2.0f * knee);
-	else
-		g = slope * over;
-	const float a = g < v->comp_gain_db ? v->comp_att : v->comp_rel;
-	v->comp_gain_db = a * v->comp_gain_db + (1.0f - a) * g;
-	return x * db2lin(v->comp_gain_db);
+	if (v->ctl == 0) {
+		const float lvl = 10.0f * log10f(v->comp_env + 1e-12f);
+		const float knee = 6.0f, over = lvl - v->p.comp_thr_db, slope = 1.0f / v->p.comp_ratio - 1.0f;
+		float g;
+		if (over <= -knee * 0.5f)
+			g = 0.0f;
+		else if (over < knee * 0.5f)
+			g = slope * (over + knee * 0.5f) * (over + knee * 0.5f) / (2.0f * knee);
+		else
+			g = slope * over;
+		const float a = g < v->comp_gain_db ? v->comp_att : v->comp_rel;
+		v->comp_gain_db = a * v->comp_gain_db + (1.0f - a) * g;
+		ramp_to(&v->r_comp, db2lin(v->comp_gain_db));
+	}
+	v->r_comp.g += v->r_comp.step;
+	return x * v->r_comp.g;
 }
 
 static inline float crush(struct voice *v, float x)
@@ -785,7 +817,7 @@ static inline float crush(struct voice *v, float x)
 		x = v->crush_held;
 	}
 	if (v->p.crush_bits > 0.0f) {
-		const float q = powf(2.0f, v->p.crush_bits - 1.0f);
+		const float q = v->crush_q;
 		/* a little dither keeps the low bits from buzzing */
 		x = floorf(x * q + 0.5f + 0.5f * rnd(&v->rng) * 0.5f) / q;
 	}
@@ -797,7 +829,7 @@ static inline void talk_track(struct voice *v, float x)
 {
 	const float fs = v->fs;
 	const float a = fabsf(x);
-	const float att = 0.995f, rel = tc(80.0f, fs);
+	const float att = 0.995f, rel = v->k_talk_rel;
 	v->talk_env = a > v->talk_env ? att * v->talk_env + (1 - att) * a : rel * v->talk_env + (1 - rel) * a;
 	const int was = v->talking;
 	if (v->talk_env > 0.008f) { /* about -42 dBFS */
@@ -808,7 +840,7 @@ static inline void talk_track(struct voice *v, float x)
 	} else {
 		v->talking = 0;
 	}
-	const float s = v->talking ? tc(25.0f, fs) : tc(300.0f, fs);
+	const float s = v->talking ? v->k_talk_on : v->k_talk_off;
 	v->talk_smooth = s * v->talk_smooth + (1 - s) * (v->talking ? 1.0f : 0.0f);
 
 	(void)was;
@@ -871,9 +903,9 @@ static inline float extras_inband(struct voice *v)
 	if (p->hum > 0.0f) {
 		v->hum_phase += (p->hum_hz > 0 ? p->hum_hz : 60.0f) / fs;
 		v->hum_phase -= floorf(v->hum_phase);
-		float h = 0.0f;
-		for (int n = 1; n <= 8; n++)
-			h += sinf(TWO_PI * v->hum_phase * (float)n) * v->hum_w[n - 1];
+		const float at = v->hum_phase * 512.0f;
+		const int hi = (int)at & 511;
+		const float h = v->hum_wave[hi] + (v->hum_wave[hi + 1] - v->hum_wave[hi]) * (at - floorf(at));
 		y += h * p->hum * 0.004f * (0.3f + 0.7f * on);
 	}
 	if (v->squelch_t > 0.0f) {
@@ -930,11 +962,18 @@ static inline void reverb_run(struct reverb *r, float in, float *outL, float *ou
 
 	/* the network */
 	float o[FDN], sum = 0.0f;
+	if (r->mod_n-- <= 0) {
+		r->mod_n = 31;
+		for (int i = 0; i < FDN; i++) {
+			r->lfo[i] += r->lfo_rate[i] * 32.0f;
+			if (r->lfo[i] > TWO_PI)
+				r->lfo[i] -= TWO_PI;
+			r->mod_step[i] = (6.0f * sinf(r->lfo[i]) - r->mod[i]) / 32.0f;
+		}
+	}
 	for (int i = 0; i < FDN; i++) {
-		r->lfo[i] += r->lfo_rate[i];
-		if (r->lfo[i] > TWO_PI)
-			r->lfo[i] -= TWO_PI;
-		const float d = r->len[i] + 6.0f * sinf(r->lfo[i]) + 8.0f;
+		r->mod[i] += r->mod_step[i];
+		const float d = r->len[i] + r->mod[i] + 8.0f;
 		float s = dl_lin(&r->line[i], d);
 		r->damp_z[i] = r->damp_a * r->damp_z[i] + (1.0f - r->damp_a) * s;
 		o[i] = r->damp_z[i] * r->g[i];
@@ -968,7 +1007,7 @@ void voice_process(struct voice *v, float **planes, size_t channels, size_t fram
 	const float space = v->k.space;
 	const float echo_mix = p->echo_mix * space, rev_mix = p->rev_mix * space;
 	const float trim = db2lin(p->trim_db + v->k.out_db);
-	const float am_a = tc(30.0f, fs);
+	const float am_a = v->k_amount;
 	const float echo_len = p->echo_ms * 0.001f * fs;
 	const float echo_a = op_coef(p->echo_lpf_hz > 0 ? p->echo_lpf_hz : 3000.0f, fs);
 
@@ -983,16 +1022,19 @@ void voice_process(struct voice *v, float **planes, size_t channels, size_t fram
 		talk_track(v, x);
 
 		/* level the mic to about -20 dBFS while talking */
-		const float adapt = tc(v->warm < 1.5f ? 250.0f : 2000.0f, fs);
+		const float adapt = v->warm < 1.5f ? v->k_fast : v->k_slow;
 		v->raw_ms = v->ms_a * v->raw_ms + (1 - v->ms_a) * x * x;
-		if (v->talking) {
+		if (v->talking)
 			v->warm += 1.0f / fs;
-			if (v->raw_ms > 1e-9f) {
+		if (v->ctl == 0) {
+			if (v->talking && v->raw_ms > 1e-9f) {
 				const float want = clampf(-20.0f - 10.0f * log10f(v->raw_ms), -12.0f, 30.0f);
 				v->pre_db = adapt * v->pre_db + (1 - adapt) * want;
 			}
+			ramp_to(&v->r_pre, db2lin(v->pre_db));
 		}
-		x *= db2lin(v->pre_db);
+		v->r_pre.g += v->r_pre.step;
+		x *= v->r_pre.g;
 
 		/* the voice */
 		x = pitch_shift(v, x);
@@ -1013,13 +1055,18 @@ void voice_process(struct voice *v, float **planes, size_t channels, size_t fram
 		/* auto level: match your normal loudness while you talk */
 		v->in_ms = v->ms_a * v->in_ms + (1 - v->ms_a) * in * in;
 		v->out_ms = v->ms_a * v->out_ms + (1 - v->ms_a) * x * x;
-		if (v->talking && v->in_ms > 1e-7f && v->out_ms > 1e-9f) {
-			const float want = clampf(10.0f * log10f(v->in_ms / v->out_ms), -36.0f, 18.0f);
-			v->level_db = adapt * v->level_db + (1 - adapt) * want;
+		if (v->ctl == 0) {
+			if (v->talking && v->in_ms > 1e-7f && v->out_ms > 1e-9f) {
+				const float want = clampf(10.0f * log10f(v->in_ms / v->out_ms), -36.0f, 18.0f);
+				v->level_db = adapt * v->level_db + (1 - adapt) * want;
+			}
+			ramp_to(&v->r_level, db2lin(v->level_db));
 		}
+		v->r_level.g += v->r_level.step;
 		/* the Apollo beeps sit at the normalized level too */
 		x += quindar(v);
-		x *= db2lin(v->level_db);
+		x *= v->r_level.g;
+		v->ctl = v->ctl + 1 == CTL ? 0 : v->ctl + 1;
 
 		/* space */
 		float L = x, R = x;

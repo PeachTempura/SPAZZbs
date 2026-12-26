@@ -127,6 +127,7 @@ struct spazz_snow {
 	int cur;
 	bool state_reset;
 	float frame_dt;
+	bool step_due, step_ok; /* the snow moves once per frame, however often it's drawn */
 	float lseed;
 
 	/* chat: phrases and what they set off */
@@ -955,6 +956,7 @@ static void snow_tick(void *data, float seconds)
 	}
 	scan_items(s);
 	s->frame_dt += dt;
+	s->step_due = true;
 }
 
 /* draws an item into its 256x256 texture (crop applied) */
@@ -1104,7 +1106,16 @@ static void snow_render(void *data, gs_effect_t *unused)
 	}
 
 	/* snow on things: where it sits and how it moves this frame */
-	const bool ledges = s->ledges_on && ledges_step(s);
+	bool ledges = false;
+	if (s->ledges_on) {
+		if (s->step_due) {
+			s->step_due = false;
+			s->step_ok = ledges_step(s);
+		}
+		/* drawn again this frame (preview, projector, transition):
+		 * nothing has moved, so use what's there */
+		ledges = s->step_ok && gs_texrender_get_texture(s->state[s->cur]) != NULL;
+	}
 
 	struct vec2 size;
 	vec2_set(&size, (float)s->width, (float)s->height);

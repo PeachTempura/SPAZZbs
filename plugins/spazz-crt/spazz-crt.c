@@ -193,6 +193,7 @@ struct spazz_crt {
 	/* render state, graphics thread only */
 	struct crt_view views[MAX_VIEWS];
 	struct crt_view *last_view;
+	float hidden_t; /* seconds since it was last on screen */
 	gs_texture_t *backdrop;
 	uint32_t back_w, back_h;
 	enum gs_color_format back_fmt;
@@ -1849,6 +1850,27 @@ static void crt_tick(void *data, float seconds)
 	c->flicker = 1.0f - fl * (0.06f * r + 0.05f * (0.5f + 0.5f * sinf(c->time * 2.0f * (float)M_PI * 7.3f)));
 
 	pump_audio(c);
+
+	/* off screen for a while: give the graphics memory back (a full-size
+	 * tube holds a stack of 16-bit pictures) */
+	if (obs_source_showing(c->source)) {
+		c->hidden_t = 0.0f;
+	} else if (c->hidden_t < 10.0f) {
+		c->hidden_t += dt;
+		if (c->hidden_t >= 10.0f) {
+			obs_enter_graphics();
+			for (int i = 0; i < MAX_VIEWS; i++) {
+				if (c->views[i].used) {
+					view_free(&c->views[i]);
+				}
+			}
+			c->last_view = NULL;
+			gs_texture_destroy(c->backdrop);
+			c->backdrop = NULL;
+			c->back_w = c->back_h = 0;
+			obs_leave_graphics();
+		}
+	}
 }
 
 static void crt_render(void *data, gs_effect_t *unused)
